@@ -1,0 +1,63 @@
+#!/bin/bash
+# Incremental FindClonePairs: compares only the NEW potential clones with the previous ones
+#
+#   FindClonePairs2 previous_blocks.xml new_blocks.xml [ previous_clones.xml ] threshold [ minclonesize ] [ maxclonesize ] [ showsource ] [ nonewnew ]
+#
+#   previous_blocks.xml  potential clones of the unchanged files (paths already r<N>/, and already
+#                        transformed / renamed / filtered / abstracted / normalized)
+#   new_blocks.xml       potential clones of the added / modified files, processed the same way
+#   previous_clones.xml  (optional) the previous revision's clone pairs (...-clones-<threshold>.xml),
+#                        paths renamed r<N-1>/ -> r<N>/ like previous_blocks.xml
+#
+# Runs tools/clonepairs2.x (NiCad's clonepairs.c modified): every new block is compared with every
+# previous block (mpcs x npcs) and with the other new blocks - never previous x previous.
+#
+# Result: <previous_blocks>-clones/<previous_blocks>-clones-<threshold>.xml
+#   with previous_clones.xml: the complete clone pairs of the revision
+#                             (kept previous pairs + new pairs, re-sorted)
+#   without it:               only the pairs that involve a new block
+# pcids refer to the file previous_blocks.xml + new_blocks.xml (in that order).
+
+ulimit -s hard 2> /dev/null
+
+lib="${0%%/scripts/FindClonePairs2}"
+if [ ! -d "${lib}" ]; then
+    echo "*** Error:  cannot find NiCad installation ${lib}"
+    exit 99
+fi
+if [ ! -x "${lib}/tools/clonepairs2.x" ]; then
+    echo "*** Error:  Missing ${lib}/tools/clonepairs2.x - compile it in ${lib}/tools with:"
+    echo "    gcc -w -ansi -fPIC -O -I . -o clonepairs2.x main.c TLI.c TLS.c clonepairs2.c"
+    exit 99
+fi
+
+usage() {
+    echo "Usage:  FindClonePairs2 previous_blocks.xml new_blocks.xml [ previous_clones.xml ] threshold [ minclonesize ] [ maxclonesize ] [ showsource ] [ nonewnew ]"
+    echo "  e.g., FindClonePairs2 systems/x/r2_old.xml systems/x/r2_new.xml systems/x/r1-clones-as-r2.xml 0.30 10 2500"
+    exit 99
+}
+[ -f "${1:-}" ] && [ -f "${2:-}" ] || usage
+prevfile="$1"; newfile="$2"; shift 2
+prevclones=""
+case "${1:-}" in
+    *.xml) [ -f "$1" ] || { echo "*** Error: $1 not found"; exit 99; }; prevclones="$1"; shift ;;
+    -) shift ;;
+esac
+threshold="${1:-}"
+[ -n "$threshold" ] || usage
+
+# Put our results next to the previous blocks file (its name gives the system name, as in NiCad)
+basename="${prevfile%%.xml}"
+resultsdir="${basename}-clones"
+mkdir "${resultsdir}" 2> /dev/null
+systemname="${basename##*/}"
+
+date
+echo "${lib}/tools/clonepairs2.x ${prevfile} ${newfile} ${prevclones} $* > ${resultsdir}/${systemname}-clones-${threshold}.xml"
+time "${lib}/tools/clonepairs2.x" "${prevfile}" "${newfile}" ${prevclones:+"$prevclones"} "$@" > "${resultsdir}/${systemname}-clones-${threshold}.xml"
+result=$?
+
+echo ""
+date
+echo ""
+exit $result

@@ -1,0 +1,25 @@
+# Built by `make` (TXL parsers in txl/, C tools in tools/) and by install_nicadpp
+*.x
+*.x.exe
+*.exe
+
+# Systems under analysis: revision snapshots, change sets, results
+/systems/
+
+# NiCad run state and logs
+.nicad_lock
+.nicadpp/
+*-clones-20*.log
+
+# Output of a NiCad run in examples/
+/examples/*_functions*
+/examples/*_blocks*
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor and OS
+*.swp
+.DS_Store
+Thumbs.db

@@ -1,115 +1,136 @@
 # NiCad++: An Incremental Clone Detector for Evolving Software Systems
-## Author : Imran Rahman Ifty
-### Khulna University 
-NiCad++ is a wrapper around NiCad 6.2. It runs NiCad on the first revision, then
-re-extracts only the changed files and compares only pairs with a new fragment.
-The clone pairs and classes are the same as full NiCad's.
 
-## Contents
+Imran Rahman Ifty · Khulna University
 
-| File | Purpose |
-|---|---|
-| `install.sh` | installs everything into your NiCad folder |
-| `scripts/git_downloader` (+ `.py`) | Git repository → revision snapshots `systems/<name>/r<N>/` |
-| `scripts/NiCadInc` (+ `nicadinc.py`) | runs one setup over a window of revisions |
-| `scripts/NiCadCompare` | runs the three setups and compares them |
-| `scripts/FindClonePairs2` | incremental clone-pair step (used by NiCadInc) |
-| `scripts/compare_blocks.py` | optional: compares the extracted fragments of the setups |
-| `tools/clonepairs2.c` | NiCad's `clonepairs` changed to compare only new fragments (`.diff`: the change) |
-| `tools/clonepairs_rev.c` | alternative clone-pair program (`ENGINE=rev`) |
-| `config/type3.cfg` | configuration of the paper (functions, θ = 0.30, 2–500 lines) |
+Incremental clone detection over the revision history of a software system, built on
+[NiCad 6.2](https://www.txl.ca/txl-nicaddownload.html).
+
+NiCad processes every revision from scratch: it extracts and normalizes every code fragment of the
+snapshot, then compares every fragment with every other one. Over a few hundred revisions almost all
+of that work is repeated — consecutive revisions of a real repository differ in a handful of files.
+
+NiCad++ runs the same detection incrementally:
+
+- only **added and modified** files are extracted and normalized; the blocks of unchanged files are
+  carried over from the previous revision (no TXL run),
+- only the **new blocks** are compared — with the previous blocks and with each other; clone pairs
+  between two unchanged blocks are taken from the previous revision,
+- clone **class ids stay stable** across revisions, so classes can be followed over the history.
+
+The result of a revision is the clone-pair and clone-class file NiCad would have written for that
+revision. `nicadpp-compare` and `MODE=verify` check this revision by revision against a full NiCad
+run.
 
 ## Requirements
 
-- Windows with **Cygwin** (packages `gcc-core`, `make`, `git`), or Linux
-- **TXL 10.8b** and **NiCad 6.2**, built (`tools/clonepairs.x` exists)
-- **Python 3.6+** (Cygwin's or Windows' python)
+| | |
+|---|---|
+| NiCad 6.2 | this repository; build it with `make` |
+| [FreeTXL](https://www.txl.ca/) 10.8+ | NiCad's parsers |
+| gcc | NiCad's tools and `clonepairs_rev.c` |
+| Python 3.6+ | revision download, block bookkeeping, class tracking |
+| git | revision snapshots |
+| Cygwin | on Windows — NiCad does not run under native Windows. Linux and macOS work too |
+
+Languages: C, C#, Java, Python, PHP, Ruby, Rust, Swift, and the others NiCad supports.
 
 ## Install
 
-```bash
-cd /cygdrive/d/NiCad-6.2           # your NiCad folder (has tools/ scripts/ config/)
-unzip NiCadPP.zip                  # creates NiCadPP/ inside it
-bash NiCadPP/install.sh
-```
-
-The installer copies the scripts and tools, removes Windows line endings, compiles
-`tools/clonepairs2.x` and `tools/clonepairs_rev.x`, and checks txl, gcc, python and git.
-Run every command below **from the NiCad folder**.
-
-## Step 1 — download revisions
+In a Cygwin terminal, in this folder:
 
 ```bash
-./scripts/git_downloader https://github.com/wumpz/jhotdraw.git --info       # 1082 revisions
-./scripts/git_downloader https://github.com/wumpz/jhotdraw.git jhotdraw 2 200 --lang java
+make                # NiCad's TXL parsers and C tools
+./install_nicadpp   # NiCad++: compiles the comparison engines, checks the dependencies
 ```
 
-Creates `systems/jhotdraw/r2 … r200` (source files only, first-parent history), plus
-`commits.xml`, `changes.csv` and `manifests/`. Revision 1 of JHotDraw is an empty
-CVS import, so the window starts at r2. A local clone path also works instead of a URL.
+Run everything from this folder, with relative paths (`./scripts/…`, `systems/…`).
+Step by step, including the Cygwin packages: [GUIDE.md](GUIDE.md).
 
-## Step 2 — run the three setups (one command)
+`install_nicadpp` also installs into an existing NiCad installation elsewhere — including NiCad 7,
+where it adds the NiCad 6 script names it uses.
+
+## Usage
 
 ```bash
-bash scripts/NiCadCompare functions java systems/jhotdraw type3 2 200
+# 1. revisions 1..200 of a repository -> systems/laravel_framework/r1 … r200 + commits.xml
+./scripts/git_downloader https://github.com/laravel/framework.git laravel_framework 1 200
+
+# 2. clone detection over those revisions, Type-3 (70% similarity)
+./scripts/nicadpp functions php systems/laravel_framework type3-2 1 200
 ```
 
-It runs, one after another:
+`nicadpp granularity language systems/<name> config first last` — granularity `functions` or
+`blocks`, config a file in `config/` (`type1`, `type2`, `type3-2`, …), one config per run.
+A stopped run continues where it left off.
 
-| Setup | What it does | Output folder |
-|---|---|---|
-| B  | full NiCad on every revision | `systems/jhotdraw/nicadfull_type3/` |
-| IB | incremental extraction + full detection | `systems/jhotdraw/nicadincext_type3/` |
-| II | NiCad++: both phases incremental | `systems/jhotdraw/nicadinc2_type3/` |
+Results land in `systems/laravel_framework/nicadpp_type3-2/`:
 
-and then writes the comparison (times, comparisons, equality with B):
-`systems/jhotdraw/nicad_3setups_functions_type3.md` and `.csv`.
+| File | Content |
+|---|---|
+| `r<N>_functions.xml`, `r<N>_functions-blind.xml` | potential clones (as NiCad writes them) |
+| `r<N>_functions-blind-clones/…-clones-0.30.xml` | clone pairs of the revision |
+| `…-clones-0.30-classes.xml` | clone classes, ids kept across revisions |
+| `…-clones-0.30-classes-changes.csv` | per class: unchanged / grown / shrunk / merged / split / new / removed |
+| `nicadpp_functions_type3-2.csv` | per revision: changed files, blocks, pairs (+/−), classes, comparisons, times |
 
-Options: add `ib,ii` to run only some setups; add a number (e.g. `8`) to run the
-baseline on 8 revisions at a time (each revision is still timed on its own).
+For snapshots that are already on disk without a change set (`systems/<name>/r1`, `r2`, `r3`, …),
+`./scripts/get-change.sh systems/<name> <language>` writes one into every revision folder.
+After `git_downloader` it is not needed.
 
-## Step 2 (alternative) — run one setup at a time
+## Measuring against NiCad
 
 ```bash
-MODE=full   ./scripts/NiCadInc functions java systems/jhotdraw type3 2 200     # B
-MODE=incext ./scripts/NiCadInc functions java systems/jhotdraw type3 2 200     # IB
-ENGINE=clonepairs2 ./scripts/NiCadInc functions java systems/jhotdraw type3 2 200   # II
+./scripts/nicadpp-compare functions php systems/laravel_framework type3-2 1 200
 ```
 
-## Step 3 — check and compare
+Runs three setups on the same revisions — full NiCad, incremental extraction with full detection,
+and fully incremental — and writes a table of their times per phase, the number of comparisons, and
+whether the clone pairs and classes of setups 2 and 3 equal those of setup 1
+(`systems/<name>/nicad_3setups_functions_type3-2.md`).
 
-```bash
-ENGINE=clonepairs2 MODE=verify  ./scripts/NiCadInc functions java systems/jhotdraw type3 2 200   # II = B?
-ENGINE=clonepairs2 MODE=compare ./scripts/NiCadInc functions java systems/jhotdraw type3 2 200   # table
-```
+## Documentation
 
-## Output of each setup
+[GUIDE.md](GUIDE.md) — install, every command, the options, the output files, troubleshooting.
 
-- `nicadinc_functions_type3.csv` — one row per revision: change set, fragments, pairs,
-  classes, comparisons and the time of each part (extraction, detection, classes, bookkeeping)
-- `r<N>_functions…-clones/` — NiCad's clone pairs and classes for every revision
-  (class ids are kept across revisions)
-- `nicadinc_functions_type3.log` — every step
+NiCad's own documentation is in [00-README-NiCad6.txt](00-README-NiCad6.txt) and
+[config/00-README.txt](config/00-README.txt).
 
-## Good to know
+## What NiCad++ adds
 
-- **Resume:** a stopped run continues where it stopped; run the same command again.
-  Delete a setup's output folder to start it again.
-- **Initial revisions:** the first revision, and a revision where ≥ 80 % of the files changed,
-  run full NiCad in every setup.
-- **Other settings:** `STEPS=1` prints every step, `PROGRESS=0` hides the progress bar,
-  `FULL_PCT=off` disables the 80 % rule.
-- **Errors after copying from Windows** (`$'\r': command not found`): run `bash NiCadPP/install.sh` again.
-- **"in use by another run":** a previous run was killed; delete `systems/<name>/.nicad_lock`.
-  
+Everything else in this repository is NiCad 6.2, unchanged.
+
+| Path | |
+|---|---|
+| `scripts/nicadpp` | the incremental pipeline |
+| `scripts/nicadpp.py` | block bookkeeping, pair carry-over, class-id tracking, verification |
+| `scripts/nicadpp-compare` | the three-setup benchmark |
+| `scripts/git_downloader`, `git_downloader.py` | git repository → revision snapshots + `commits.xml` |
+| `scripts/get-change.sh`, `get-change.ps1`, `get-change.bat` | change set per revision, written into the snapshots |
+| `scripts/compare_blocks.py` | checks that the setups extracted the same blocks |
+| `scripts/FindClonePairs2` | `FindClonePairs` for `clonepairs2.x` |
+| `tools/clonepairs_rev.c` | incremental clone-pair detection (default engine) |
+| `tools/clonepairs2.c`, `clonepairs2.diff` | NiCad's `clonepairs.c` made incremental, and the diff |
+| `install_nicadpp` | builds the above, or installs it into another NiCad installation |
+
 ## Acknowledgments
 
-I would like to express my sincere gratitude to my supervisors, **Dr. Manishankar Mondal** and **Dr. Chanchal K. Roy**, for their invaluable guidance, insightful feedback, and continuous support throughout the development of NiCad++. Their expertise and contributions to the field of software clone detection have been a great source of inspiration for this work. I am deeply grateful for their encouragement and mentorship, which have contributed significantly to the development and refinement of this framework.
+I would like to express my sincere gratitude to my supervisors, **Dr. Manishankar Mondal** and
+**Dr. Chanchal K. Roy**, for their invaluable guidance, insightful feedback, and continuous support
+throughout the development of NiCad++. Their expertise and contributions to the field of software
+clone detection have been a great source of inspiration for this work. I am deeply grateful for
+their encouragement and mentorship, which have contributed significantly to the development and
+refinement of this framework.
 
+## License and attribution
 
-**Note:** NiCad++ is developed on top of the original NiCad clone detector by Cordy and Roy [1]. It extends NiCad 6.2 with incremental extraction and clone-pair comparison for evolutionary software systems.
+NiCad++ is developed on top of the original NiCad clone detector by Cordy and Roy [1]. It extends
+NiCad 6.2 with incremental extraction and clone-pair comparison for evolving software systems.
 
-**Reference**
+NiCad is Copyright 2011–2020 J.R. Cordy and C.K. Roy, Queen's University, and is included here
+under [its own license](LICENSE.txt). Published work that uses NiCad++ must acknowledge NiCad, as
+NiCad's license requires. See [NOTICE.md](NOTICE.md) for what each license covers and for what has
+been added.
 
-[1] J. R. Cordy and C. K. Roy, “The NiCad Clone Detector,” in *Proc. IEEE 19th International Conference on Program Comprehension (ICPC)*, 2011, pp. 219–220, doi: [10.1109/ICPC.2011.26](https://doi.org/10.1109/ICPC.2011.26).
-
+[1] J.R. Cordy and C.K. Roy, "The NiCad Clone Detector," in *Proc. IEEE 19th International
+Conference on Program Comprehension (ICPC)*, 2011, pp. 219–220,
+doi: [10.1109/ICPC.2011.26](https://doi.org/10.1109/ICPC.2011.26).

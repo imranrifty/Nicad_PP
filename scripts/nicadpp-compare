@@ -1,0 +1,98 @@
+#!/bin/bash
+# ============================================================
+# nicadpp-compare - run the three setups on the same revisions and compare them
+#
+#   ./scripts/nicadpp-compare granularity language systems/<name> config first_rev last_rev [threads] [setups]
+#
+#   granularity  functions or blocks (may be left out: functions)
+#   threads      revisions of the baseline run at the same time (default 1); each revision is
+#                still timed on its own. Setups ib and ii always run one revision after another
+#                (every revision needs the previous one).
+#   setups       which setups to run, comma separated (default b,ib,ii):
+#                b = baseline, ib = incremental extraction + baseline detection,
+#                ii = incremental extraction + incremental detection
+#                the comparison table always uses the results of all three folders
+#
+#   e.g.  ./scripts/nicadpp-compare functions cs systems/greenshot type3 1000 1500
+#         ./scripts/nicadpp-compare functions cs systems/greenshot type3 1000 1500 8 b,ib,ii
+#         ./scripts/nicadpp-compare functions cs systems/greenshot type3 1000 1500 8 b      (baseline only)
+#         ./scripts/nicadpp-compare functions cs systems/greenshot type3 1000 1500 ib,ii    (baseline done before)
+#         ./scripts/nicadpp-compare blocks java systems/jhotdraw type2 1 6
+#
+#   Stopped runs continue (Ctrl+C, shutdown): every setup keeps each finished revision with its
+#   own times (the CSV of the setup gets its row as soon as it is saved); running the same
+#   command again runs only what is missing. With threads, a revision finished out of order is
+#   kept and saved to the CSV when the revisions before it are saved.
+#   Setups whose revisions are all done are not run again (no extraction twice): the
+#   comparison uses their results. Before the comparison every revision of the range is checked
+#   in all three setups; what is missing is shown with the command that finishes it.
+#
+#
+#   1. baseline              full extraction + full detection on every revision   (MODE=full)
+#   2. incext                incremental extraction + baseline detection          (MODE=incext)
+#                            (changed files extracted; clonepairs.x on all blocks)
+#   3. inc                   incremental extraction + incremental detection       (MODE=inc)
+#                            (changed files extracted; new blocks x previous blocks)
+#
+# Then a table with the time of each phase, the comparisons, and whether 2 and 3 give the
+# same clone pairs and classes as 1:
+#   systems/<name>/nicad_3setups_<gran>_<config>.md   (summary)
+#   systems/<name>/nicad_3setups_<gran>_<config>.csv  (per revision)
+#
+# Environment: ENGINE=clonepairs2 (default) or rev for setup 3. Revisions already done by a
+#              setup are not run again (delete its folder to re-run).
+# ============================================================
+set -u
+usage() {
+    echo "Usage: ./scripts/nicadpp-compare granularity language systems/<name> config first_rev last_rev [threads] [setups]"
+    echo "  e.g. ./scripts/nicadpp-compare functions cs systems/greenshot type3 1000 1500 8 b,ib,ii"
+    echo "       ./scripts/nicadpp-compare functions cs systems/greenshot type3 1000 1500 8 b"
+    echo "       ./scripts/nicadpp-compare functions cs systems/greenshot type3 1000 1500 ib,ii"
+    echo "       granularity: functions or blocks;  threads: baseline revisions at the same time (default 1)"
+    echo "       setups: b = baseline, ib = incremental extraction + baseline detection,"
+    echo "               ii = incremental extraction + incremental detection; comma separated (default b,ib,ii)"
+    exit 99
+}
+gran=functions
+case "${1:-}" in functions|blocks) gran=$1; shift ;; esac
+[ $# -lt 5 ] && usage
+lang=$1; sys=$2; cfg=$3; first=$4; last=$5
+shift 5
+# optional, in any order: threads (a number, baseline only) and the setups (b, ib, ii)
+ONLY="${ONLY:-1 2 3}"; sel=""; threads=1
+for x in "$@"; do                         # "ib,ii" or "ib, ii" or "ib ii"
+    if [[ "$x" =~ ^[0-9]+$ ]]; then
+        [ "$x" -ge 1 ] || { echo "*** Error: threads must be >= 1"; usage; }
+        threads=$x; continue
+    fi
+    for t in ${x//,/ }; do
+        case "$t" in
+            b)  sel="$sel 1" ;;
+            ib) sel="$sel 2" ;;
+            ii) sel="$sel 3" ;;
+            *)  echo "*** Error: unknown setup '$t' (use b, ib, ii - e.g. ib,ii)"; usage ;;
+        esac
+    done
+done
+[ -n "$sel" ] && ONLY=$(printf '%s\n' $sel | sort -u | tr '\n' ' ')
+[[ "$first" =~ ^[0-9]+$ ]] && [[ "$last" =~ ^[0-9]+$ ]] || { echo "*** Error: first_rev and last_rev must be numbers"; usage; }
+[ -f "config/${cfg}.cfg" ] || { echo "*** Error: config/${cfg}.cfg not found. Configs:"; ls config/ 2> /dev/null | sed -n 's/\.cfg$//p' | grep -v report | tr '\n' ' '; echo; exit 99; }
+set -- "$gran" "$lang" "$sys" "$cfg" "$first" "$last"
+
+here="$(dirname "$0")"
+export ENGINE="${ENGINE:-clonepairs2}"
+[ -n "${PROGRESS:-}" ] && export PROGRESS     # progress bar: shown in a terminal (PROGRESS=0: never)
+export TIMING_REPEAT="${TIMING_REPEAT:-3}"   # clone detection time = fastest of 3 runs (same result)
+for s in $ONLY; do
+    case "$s" in
+        1) echo "=== 1. baseline: full extraction + full detection ($threads thread(s))"
+           MODE=full bash "$here/nicadpp" "$@" "$threads" || exit $? ;;
+        2) echo "=== 2. incremental extraction + baseline detection"
+           MODE=incext bash "$here/nicadpp" "$@" || exit $? ;;
+        3) echo "=== 3. incremental extraction + incremental detection (ENGINE=$ENGINE)"
+           MODE=inc bash "$here/nicadpp" "$@" || exit $? ;;
+    esac
+done
+echo ""
+echo "=== comparison"
+NC_THREADS=$threads MODE=compare bash "$here/nicadpp" "$@"

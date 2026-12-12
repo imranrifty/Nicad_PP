@@ -1,0 +1,16 @@
+# The shell scripts, TXL programs and NiCad's C sources must be checked out with LF
+# line endings on every platform: bash does not accept CRLF, and this overrides a
+# core.autocrlf=true setting on Windows.
+* text=auto eol=lf
+
+# Run from cmd / PowerShell, not from bash
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Never touched
+*.gif binary
+*.png binary
+*.jpg binary
+*.jar binary
+*.zip binary
+*.x binary

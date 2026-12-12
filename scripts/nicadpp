@@ -1,0 +1,1306 @@
+#!/bin/bash
+# ============================================================
+# nicadpp - incremental NiCad clone detection over revisions
+#
+#   ./scripts/nicadpp granularity language systems/<name> config first_rev last_rev
+#
+# systems/<name>/r<N>/     snapshot of revision N (from git_downloader)
+# systems/<name>/r<N>/changes  changed files of revision N (from scripts/get-change.sh):
+#             one line per file, 'A "path"' added / 'M "path"' modified / 'D "path"' deleted,
+#             paths relative to r<N>/. Used as the change set when it is there (CHANGES=auto):
+#               ./scripts/get-change.sh systems/<name> java <first_rev> <last_rev>
+#               scripts\get-change.bat systems\<name> java <first_rev> <last_rev>   (cmd)
+# systems/<name>/commits.xml  added / modified / deleted / renamed / copied files per revision
+#
+# r<first>  : full NiCad (baseline) - the steps of the nicad script:
+#             Extract, Transform, Rename, Filter, Abstract, Normalize,
+#             FindClonePairs, ClusterPairs (+ reports if the config asks for them)
+# r<N>      : incremental, from r<N-1>:
+#   1. old  = potential clones of r<N-1> without deleted / modified files,
+#             paths renamed r<N-1>/ -> r<N>/ (renamed files relabeled, no TXL)
+#   2. new  = Extract ONLY the added / modified files, then the same
+#             Transform / Rename / Filter / Abstract / Normalize, ONLY on them
+#   3. clone pairs: new x old and new x new, never old x old; the pairs among old blocks
+#      come from r<N-1>; clones of deleted / modified files disappear with their blocks
+#        ENGINE=rev (default)  tools/clonepairs_rev.x: exact - the same files as a full NiCad
+#                              run, byte for byte; fast (filters, bit-parallel LCS)
+#        ENGINE=clonepairs2    tools/clonepairs2.x (NiCad's clonepairs.c modified: new blocks
+#                              x previous blocks); it keeps the pairs of r<N-1> between
+#                              unchanged blocks and re-sorts everything
+#   4. ClusterPairs -> classes; class ids are kept across revisions:
+#      a class keeps its id when blocks join or leave it, classes made only of new
+#      blocks get new ids, merges / splits / removals are recorded
+#   5. totals of the revision -> nicadpp_<granularity>_<config>.csv
+#
+# Output: systems/<name>/nicadpp_<config>/   (same file names as NiCad)
+#   r<N>_<gran>.xml                               potential clones
+#   r<N>_<gran>-<norm>.xml                        after renaming etc. (if the config has any)
+#   r<N>_<gran>-<norm>-clones/r<N>_...-clones-<thr>.xml          clone pairs
+#   r<N>_<gran>-<norm>-clones/r<N>_...-clones-<thr>-classes.xml  clone classes (tracked ids)
+#   r<N>_<gran>-<norm>-clones/r<N>_...-clones-<thr>-classes-changes.csv  what happened to each class
+#   r<N>_<gran>-<norm>-clones/r<N>_...-clones-<thr>-allpairs.xml  pairs before pruning (state)
+#
+# Environment:
+#   MODE=full     standard NiCad on every revision into systems/<name>/nicadfull_<config>/
+#   MODE=incext   incremental extraction + baseline detection (clonepairs.x on all blocks of
+#                 every revision) into systems/<name>/nicadext_<config>/
+#   MODE=verify   compare nicadpp_<config> with nicadfull_<config> revision by revision
+#   MODE=compare  table of the three setups (full, incext, inc) -> nicad_3setups_<gran>_<config>.csv/.md
+#   ENGINE=rev | clonepairs2   see step 3 (clonepairs2 writes to systems/<name>/nicadpp2_<config>/)
+#   CHANGES=auto  change set of a revision: the 'changes' file in its snapshot if there is one,
+#                 else the content hashes of the two snapshots, else commits.xml (default)
+#     CHANGES=hash   ignore the 'changes' files, always hash the two snapshots
+#     CHANGES=file   use only the 'changes' files; a revision without one is run as a baseline
+#   CHECK=0       do not check the baseline pairs against the original clonepairs.x
+#   PROGRESS=0    no progress line
+#   EXTRACTOR=Extract_fast   use scripts/Extract_fast instead of scripts/Extract
+#   STEPS=1       print every step of every revision (always written to the log)
+#   KEEP_WORK=1   keep temporary files
+#   OUT_NAME=dir  other output folder name
+#   NICADPP_ROUND=trunc|nearest   rounding of clonepairs.x (detected automatically)
+#   THREADS=8     (or 7th argument) MODE=full only: 8 revisions at the same time (r1..r8, then
+#                 the next ones as they finish); each revision is timed on its own, so the
+#                 per-revision times are as in a sequential run - only the whole run is shorter.
+#                 Default 1 (one revision after another). A revision finished out of order is
+#                 kept (.nicadpp/cache_<gran>/) and saved to the CSV when the ones before it are.
+#
+# Resume: every finished revision is saved at once (its CSV row with its times + a done file);
+# a stopped run (Ctrl+C, shutdown) started again with the same command runs only the rest.
+# MODE=full writes <output>/nicadpp_<gran>_<config>_progress.txt (saved / finished / running).
+#   FULL_PCT=80   a revision where >= 80% of the source files are added / modified (and more
+#                 than 20 files), or whose previous revision has no code, is run as a baseline
+#                 (full extraction); FULL_PCT=off: only the previous-revision-has-no-code rule
+#
+# Speed: the NiCad programs (clonepairs.x, clonepairs2.x, cloneclasses.x) are run directly,
+# not through their scripts; the changed files are staged with one cp; the helper work of a
+# revision is one Python process before and one after the clone detection; the shell loop
+# starts no processes of its own (Cygwin starts processes slowly).
+# ============================================================
+
+set -u
+export LC_ALL=C
+ulimit -s hard 2> /dev/null     # as NiCad's scripts (deep recursion in the clone tools)
+
+usage() {
+    echo "Usage:  ./scripts/nicadpp granularity language systems/<name> config first_rev last_rev [threads]"
+    echo "   e.g. ./scripts/nicadpp functions java systems/gson type3-2 1500 1540"
+    echo "        MODE=full   ./scripts/nicadpp ...   (standard NiCad per revision, for comparison)"
+    echo "        MODE=incext ./scripts/nicadpp ...   (incremental extraction + baseline detection)"
+    echo "        MODE=verify ./scripts/nicadpp ...   (compare incremental with full)"
+}
+
+# ---- installation -----------------------------------------------------
+if [ -d ./tools ] && [ -d ./scripts ]; then lib=.
+else echo "*** Error: run from the NiCad folder (where tools/ and scripts/ are)"; exit 99; fi
+[ $# -lt 6 ] && { usage; exit 99; }
+
+granularity=$1; language=$2; system_base="${3%/}"; config_name=$4; first_rev=$5; last_rev=$6
+THREADS_ARG="${7:-}"                  # optional: revisions at the same time (MODE=full)
+if [ -n "$THREADS_ARG" ] && ! [[ "$THREADS_ARG" =~ ^[0-9]+$ ]]; then echo "*** Error: threads must be a number (got '$THREADS_ARG')"; exit 99; fi
+MODE="${MODE:-inc}"
+ENGINE="${ENGINE:-rev}"
+CHANGES="${CHANGES:-auto}"
+case "$CHANGES" in auto|file|hash) ;; *) echo "*** Error: CHANGES must be auto, file or hash (got '$CHANGES')"; exit 99 ;; esac
+config="${lib}/config/${config_name}.cfg"
+[ -s "$config" ] || { echo "*** Error: configuration file $config not found"; exit 99; }
+[ -d "$system_base" ] || { echo "*** Error: $system_base not found"; exit 99; }
+
+threshold=0.30; minsize=10; maxsize=2500
+transform=none; rename=none; filter=none; abstract=none; normalize=none
+cluster=yes; report=no; include=""; exclude=""
+# shellcheck disable=SC1090
+source <(tr -d '\r' < "$config")
+if [[ "$threshold" =~ [0-9].[0-9]$ ]]; then threshold="${threshold}0"; fi   # as nicad does
+
+# extraction: scripts/Extract (NiCad's standard); EXTRACTOR=Extract_fast to use another one
+EXTRACT="${lib}/scripts/${EXTRACTOR:-Extract}"
+[ -f "$EXTRACT" ] || { echo "*** Error: $EXTRACT not found"; exit 99; }
+# a NiCad script: run it directly, or with bash if Windows permissions left it not executable
+runscript() { if [ -x "$1" ]; then "$@"; else bash "$@"; fi; }
+
+chain=""
+[ "$transform" != none ] && chain="${chain}-${transform}"
+[ "$rename" != none ] && chain="${chain}-${rename}"
+[ "$filter" != none ] && chain="${chain}-filter"
+[ "$abstract" != none ] && chain="${chain}-abstract"
+[ "$normalize" != none ] && chain="${chain}-normalized"
+
+if [ "$ENGINE" = "clonepairs2" ]; then inc_dir="${system_base}/${OUT_NAME:-nicadpp2_${config_name}}"
+else inc_dir="${system_base}/${OUT_NAME:-nicadpp_${config_name}}"; fi
+full_dir="${system_base}/nicadfull_${config_name}"
+incext_dir="${system_base}/nicadext_${config_name}"
+case "$MODE" in
+    full) OUT="$full_dir" ;;
+    incext) OUT="$incext_dir" ;;
+    inc|verify|compare) OUT="$inc_dir" ;;
+    *) echo "*** Error: MODE must be inc, incext, full, verify or compare"; exit 99 ;;
+esac
+
+# ---- python (Cygwin or Windows) -----------------------------------------
+PY=""
+for cand in python3 python; do
+    command -v "$cand" > /dev/null 2>&1 || continue
+    "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 6) else 1)' 2> /dev/null && { PY="$cand"; break; }
+done
+[ -n "$PY" ] || { echo "*** Error: Python 3 not found"; exit 99; }
+HELPER="${lib}/scripts/nicadpp.py"
+[ -f "$HELPER" ] || { echo "*** Error: $HELPER not found"; exit 99; }
+py() { "$PY" "$HELPER" "$@"; }        # (Windows Python may end lines with \r: kv removes it)
+
+# version of the results: v5 for the incremental setups (change set from the snapshots,
+# no block twice); the baseline results of v4 stay valid.
+# fp_for MODE ROUND: the fingerprint written to done_<gran>_r<N> when r<N> is finished
+fp_for() {
+    local v=v5; [ "$1" = "full" ] && v=v4
+    { echo "$v $granularity $language $2 $([ "$1" = "inc" ] && echo "$ENGINE")"; tr -d '\r' < "$config"; } | cksum | cut -d' ' -f1
+}
+
+# ---- compare mode: the three setups side by side --------------------------
+if [ "$MODE" = "compare" ]; then
+    rep="${system_base}/nicad_3setups_${granularity}_${config_name}"
+    # first: does every revision of the range have its results in all three setups?
+    cargs=()
+    for s in "b:full:$full_dir" "ib:incext:$incext_dir" "ii:inc:$inc_dir"; do
+        n=${s%%:*}; r=${s#*:}; m=${r%%:*}; d=${r#*:}
+        rnd=""; [ -f "$d/.nicadpp/round" ] && read -r rnd < "$d/.nicadpp/round"
+        f=-; [ -n "$rnd" ] && f=$(fp_for "$m" "$rnd")
+        cargs+=(--setup "$n" "$d" "$f")
+    done
+    py coverage --sysbase "$system_base" --gran "$granularity" --chain="$chain" --thr "$threshold" \
+        --first "$first_rev" --last "$last_rev" "${cargs[@]}" --threads "${NC_THREADS:-1}" \
+        --run-cmd "./scripts/nicadpp-compare $granularity $language $system_base $config_name $first_rev $last_rev"
+    rc=$?
+    case "$rc" in
+        0|3) ;;                  # all revisions / only the revisions that all three setups have
+        4) exit 1 ;;             # nothing to compare yet (the message says what to run)
+        *) echo "*** Error: checking the results failed"; exit 99 ;;
+    esac
+    py compare3 --full "$full_dir" --incext "$incext_dir" --inc "$inc_dir" \
+        --csvname "nicadpp_${granularity}_${config_name}.csv" --gran "$granularity" --chain="$chain" \
+        --thr "$threshold" --first "$first_rev" --last "$last_rev" --csv "${rep}.csv" --md "${rep}.md"
+    exit $?
+fi
+
+# ---- verify mode ----------------------------------------------------------
+if [ "$MODE" = "verify" ]; then
+    py verify --inc "$inc_dir" --full "$full_dir" --gran "$granularity" --chain="$chain" --thr "$threshold" \
+        --first "$first_rev" --last "$last_rev" --csv "${inc_dir}_${granularity}_verify.csv" \
+        --inc-csv "$inc_dir/nicadpp_${granularity}_${config_name}.csv" \
+        --full-csv "$full_dir/nicadpp_${granularity}_${config_name}.csv"
+    exit $?
+fi
+
+# ---- clone-pair program ------------------------------------------------------
+build_tool() {        # build_tool name: tools/<name>.x from tools/<name>.c (or scripts/<name>.c)
+    local name=$1 src=""
+    for s in "${lib}/tools/$name.c" "${lib}/scripts/$name.c"; do [ -f "$s" ] && { src="$s"; break; }; done
+    if [ -x "${lib}/tools/$name.x" ] && { [ -z "$src" ] || [ ! "$src" -nt "${lib}/tools/$name.x" ]; }; then return 0; fi
+    [ -n "$src" ] || { echo "*** Error: tools/$name.c not found"; exit 99; }
+    [ "$src" != "${lib}/tools/$name.c" ] && cp "$src" "${lib}/tools/$name.c"
+    echo "Compiling tools/$name.x ..."
+    if [ "$name" = "clonepairs2" ]; then        # generated Turing+ C: NiCad's runtime, as tools/Makefile does
+        local extra=""; [ "${OS:-}" = "Windows_NT" ] && extra="-Wl,--stack,0x20000000"
+        ( cd "${lib}/tools" && gcc -w -ansi -fPIC -O -I . $extra -o clonepairs2.x main.c TLI.c TLS.c clonepairs2.c ) \
+            || { echo "*** Error: gcc failed - compile tools/clonepairs2.c like NiCad's other tools (tools/Makefile)"; exit 99; }
+    else
+        gcc -O2 -o "${lib}/tools/$name.x" "${lib}/tools/$name.c" -lm || { echo "*** Error: gcc failed (Cygwin: install gcc-core)"; exit 99; }
+    fi
+    [ -f "${lib}/tools/$name.x.exe" ] && [ ! -f "${lib}/tools/$name.x" ] && mv "${lib}/tools/$name.x.exe" "${lib}/tools/$name.x"
+    return 0
+}
+if [ "$MODE" = "inc" ]; then
+    case "$ENGINE" in
+        rev) build_tool clonepairs_rev ;;
+        clonepairs2) build_tool clonepairs2
+            [ -f "${lib}/scripts/FindClonePairs2" ] || { echo "*** Error: scripts/FindClonePairs2 not found"; exit 99; } ;;
+        *) echo "*** Error: ENGINE must be rev or clonepairs2"; exit 99 ;;
+    esac
+fi
+export NICADPP_INCPAIRS=0            # if the old NiCad++ wrapper is installed: use the original
+
+STATE="$OUT/.nicadpp"
+mkdir -p "$STATE/changes"
+work="$STATE/work"; rm -rf "$work"; mkdir -p "$work"
+rm -f "$STATE/extract_warned"
+log_file="$OUT/nicadpp_${granularity}_${config_name}.log"
+csv_file="$OUT/nicadpp_${granularity}_${config_name}.csv"
+if [ -z "${PROGRESS:-}" ]; then if [ -t 1 ]; then PROGRESS=1; else PROGRESS=0; fi; fi
+COLS=200
+if [ "$PROGRESS" = "1" ]; then           # terminal width: the progress line must fit on one line
+    read -r _ COLS < <(stty size < /dev/tty 2> /dev/null); [[ "${COLS:-}" =~ ^[0-9]+$ ]] || COLS=${COLUMNS:-120}
+fi
+status() { [ "$PROGRESS" = "1" ] && printf '\r\033[K%s' "$*"; }
+# progress DONE TOTAL START_MS TEXT: [#########...........]  12/501   2%  3m10s, about 2h05m left  TEXT
+fmt_dur() { local t=$(( $1 / 1000 )); if [ "$t" -ge 3600 ]; then printf -v DUR '%dh%02dm' $((t / 3600)) $((t % 3600 / 60)); elif [ "$t" -ge 60 ]; then printf -v DUR '%dm%02ds' $((t / 60)) $((t % 60)); else DUR="${t}s"; fi; }
+progress() {
+    [ "$PROGRESS" = "1" ] || return 0
+    local d=$1 n=$2 t0=$3 txt="${4:-}" w=30 f bar el left=""
+    [ "$n" -gt 0 ] || n=1
+    f=$(( d * w / n )); printf -v bar '%*s' "$f" ''; bar=${bar// /#}; printf -v bar '%-*s' "$w" "$bar"; bar=${bar// /.}
+    now; el=$(( NOW - t0 )); fmt_dur "$el"; el=$DUR
+    if [ "$d" -gt 0 ] && [ "$d" -lt "$n" ]; then fmt_dur $(( (NOW - t0) * (n - d) / d )); left=", about $DUR left"; fi
+    printf -v PROGRESS_LINE '[%s] %d/%d %3d%%  %s%s  %s' "$bar" "$d" "$n" $(( d * 100 / n )) "$el" "$left" "$txt"
+    printf '\r\033[K%s' "${PROGRESS_LINE:0:$(( ${COLS:-200} - 1 ))}"
+}
+log() { echo "$*" >> "$log_file"; }
+die() {
+    status ""; echo "*** Error: $*"; log "*** Error: $*"
+    echo "--- last lines of $log_file:"; tail -n 15 "$log_file" | sed 's/^/    /'
+    exit 99
+}
+step() { log "     $*"; [ "${STEPS:-0}" = "1" ] && { status ""; echo "     $*"; }; return 0; }   # STEPS=1: show each step
+
+# ---- lock ------------------------------------------------------------------
+lock_file="${system_base}/.nicad_lock"
+if [ -f "$lock_file" ]; then
+    read -r lpid lwhat < "$lock_file"
+    # a live process with that id that is a nicadpp (after a restart the id may be another program's)
+    if [ -n "${lpid:-}" ] && kill -0 "$lpid" 2> /dev/null && \
+       { [ ! -r "/proc/$lpid/cmdline" ] || tr '\0' ' ' < "/proc/$lpid/cmdline" 2> /dev/null | grep -q 'NiCad'; }; then
+        echo "*** Error: $system_base is in use by another run ($lwhat, pid $lpid)"
+        echo "    (if no other nicadpp / nicadpp-compare is running - e.g. after a restart - delete $lock_file)"; exit 98
+    fi
+fi
+echo "$$ nicadpp-$MODE" > "$lock_file"
+# threads (MODE=full): each runs in its own process group; a stop (Ctrl+C, error) stops them all,
+# so no thread goes on alone and no half-extracted revision is kept
+RUNJOBS=""; RUNREVS=""
+kill_jobs() {
+    local p
+    [ -n "$RUNJOBS" ] || return 0
+    for p in $RUNJOBS; do kill -TERM -- "-$p" 2> /dev/null || kill -TERM "$p" 2> /dev/null; done
+    sleep 1                                  # then the half-written Extract outputs are removed
+    for p in $RUNREVS; do rm -f "${system_base}/r${p}_${granularity}.xml"; done
+    RUNJOBS=""; RUNREVS=""; return 0
+}
+trap 'kill_jobs; [ "$(cut -d" " -f1 "$lock_file" 2>/dev/null)" = "$$" ] && rm -f "$lock_file"; [ "${KEEP_WORK:-0}" = "1" ] || rm -rf "$work" "$STATE/stage"; [ "$PROGRESS" = "1" ] && echo' EXIT
+trap 'exit 130' INT TERM
+
+# ---- rounding of clonepairs.x (the NiCad tools truncate: round(x) = (int)x) ----------
+if [ -z "${NICADPP_ROUND:-}" ]; then
+    if [ -f "$STATE/round" ]; then NICADPP_ROUND=$(cat "$STATE/round")
+    else
+        t="$work/roundtest.xml"
+        { for f in A B; do
+              echo "<source file=\"roundtest/$f.java\" startline=\"1\" endline=\"14\">"
+              for i in $(seq 1 13); do echo "a$i ( ) ;"; done
+              echo "last$f ( ) ;"
+              echo "</source>"
+          done; } > "$t"
+        sim=$("${lib}/tools/clonepairs.x" "$t" 0.30 1 100 2> /dev/null | sed -n 's/.*similarity="\([0-9]*\)".*/\1/p' | head -1)
+        case "$sim" in 92) NICADPP_ROUND=trunc ;; 93) NICADPP_ROUND=nearest ;; *) NICADPP_ROUND=trunc ;; esac
+        echo "$NICADPP_ROUND" > "$STATE/round"
+    fi
+fi
+export NICADPP_ROUND
+
+fingerprint=$(fp_for "$MODE" "$NICADPP_ROUND")
+
+# ---- commits.xml -> changes/r<id>.meta / .tsv --------------------------------
+commits_file="${system_base}/commits.xml"
+have_commits=0
+if [ -f "$commits_file" ]; then
+    have_commits=1
+    awk -v dir="$STATE/changes" '
+    function attr(s, name,   re, v) {
+        re = "[ \t]" name "=\"[^\"]*\""
+        if (!match(s, re)) return ""
+        v = substr(s, RSTART + length(name) + 3, RLENGTH - length(name) - 4)
+        gsub(/&quot;/, "\"", v); gsub(/&apos;/, "\047", v)
+        gsub(/&lt;/, "<", v); gsub(/&gt;/, ">", v); gsub(/&amp;/, "\\&", v)
+        return v
+    }
+    function finish() { if (cur != "") { close(tsv); close(meta) }; cur = "" }
+    /<revision[ \t>\/]/ {
+        finish()
+        cur = attr($0, "id"); kind = ""
+        if (cur == "") next
+        tsv = dir "/r" cur ".tsv"; meta = dir "/r" cur ".meta"
+        printf "" > tsv
+        print attr($0, "type") "\t" attr($0, "hash") "\t" attr($0, "parent") > meta
+        if ($0 ~ /\/>[ \t]*$/) finish()
+        next
+    }
+    cur == "" { next }
+    /<\/revision>/ { finish(); next }
+    /<added[ \t>]/    { kind = "added" }
+    /<modified[ \t>]/ { kind = "modified" }
+    /<deleted[ \t>]/  { kind = "deleted" }
+    /<renamed[ \t>]/  { kind = "renamed" }
+    /<copied[ \t>]/   { kind = "copied" }
+    /<\/(added|modified|deleted|renamed|copied)>/ { kind = "" }
+    /<file[ \t]/ {
+        p = attr($0, "path"); if (p == "") next
+        k = (kind == "" ? "modified" : kind)
+        if (k == "renamed") {
+            o = attr($0, "old_path"); if (o == "") o = attr($0, "oldpath"); if (o == "") o = attr($0, "from")
+            if (o == "") k = "added"
+            print k "\t" p "\t" o > tsv
+        } else if (k == "copied") print k "\t" p "\t" attr($0, "source") > tsv
+        else print k "\t" p "\t" > tsv
+    }
+    END { finish() }
+    ' "$commits_file"
+fi
+
+# ---- NiCad steps ----------------------------------------------------------------
+count_blocks() { if [ -s "$1" ]; then grep -c '^<source ' "$1"; else echo 0; fi; }
+
+# now: milliseconds in NOW, without starting a process (Cygwin starts processes slowly)
+if [ -n "${EPOCHREALTIME:-}" ]; then
+    now() { local t=${EPOCHREALTIME/[.,]/}; NOW=$(( 10#$t / 1000 )); }
+else
+    now() { NOW=$(( $(date +%s%N) / 1000000 )); }
+fi
+# kv PREFIX "a=1 b=2" -> PREFIX_a=1 PREFIX_b=2 (no subshells)
+kv() { local x; for x in ${2//$'\r'/}; do [ "${x#*=}" != "$x" ] && printf -v "${1}_${x%%=*}" '%s' "${x#*=}"; done; return 0; }
+
+# run_norm_step Script arg suffix: one NiCad normalization step on ${pc}.xml -> ${pc}${suffix}.xml
+# Accepted when the output file has the same blocks as the input, even if the script's exit
+# code is not 0 (streamprocess can report a failed TXL batch while keeping the blocks).
+run_norm_step() {
+    local script="$1" arg="$2" suffix="$3" out rc nin nout
+    out="${pc}${suffix}.xml"
+    nin=$(count_blocks "${pc}.xml")
+    if [ "$nin" = "0" ]; then
+        : > "$out"; pc="${pc}${suffix}"            # no blocks (e.g. a revision without source files)
+        return 0
+    fi
+    [ -f "${lib}/scripts/$script" ] || { NORM_ERR="scripts/$script not found"; return 1; }
+    rm -f "$out"
+    runscript "${lib}/scripts/$script" "$granularity" "$language" "${pc}.xml" "$arg" >> "$log_file" 2>&1; rc=$?
+    if [ ! -s "$out" ]; then
+        NORM_ERR="scripts/$script $granularity $language ${pc}.xml $arg: exit code $rc, no output file $out"
+        return 1
+    fi
+    nout=$(count_blocks "$out")
+    if [ "$nin" != "$nout" ]; then
+        NORM_ERR="scripts/$script: $nin blocks in ${pc}.xml but $nout in $out (exit code $rc)"
+        return 1
+    fi
+    [ "$rc" = "0" ] || log "   [warning] scripts/$script exit code $rc, but $out is complete ($nout blocks) - used"
+    pc="${pc}${suffix}"
+    return 0
+}
+
+# normalize_chain file.xml -> NORM_OUT = the final file (transform, rename, filter, abstract, normalize)
+normalize_chain() {
+    pc="${1%.xml}"; NORM_ERR=""
+    if [ "$transform" != none ]; then run_norm_step Transform "$transform" "-${transform}" || return 1; fi
+    if [ "$rename" != none ]; then run_norm_step Rename "$rename" "-${rename}" || return 1; fi
+    if [ "$filter" != none ]; then run_norm_step Filter "$filter" "-filter" || return 1; fi
+    if [ "$abstract" != none ]; then run_norm_step Abstract "$abstract" "-abstract" || return 1; fi
+    if [ "$normalize" != none ]; then run_norm_step Normalize "$normalize" "-normalized" || return 1; fi
+    NORM_OUT="${pc}.xml"
+}
+
+# tm VAR cmd...: run a program and add its wall time (ms) to VAR
+tm() { local var=$1 t0 rc; shift; now; t0=$NOW; "$@"; rc=$?; now; printf -v "$var" '%d' $(( ${!var} + NOW - t0 )); return $rc; }
+
+# tmin VAR cmd...: run the clone-detection program TIMING_REPEAT times (same input, same output)
+# and add the FASTEST run to VAR; the extra runs are kept out of all times (REP_EXTRA).
+# A single run of a 0.2 s program on Windows varies by +-0.1 s (file cache, virus scanner).
+TIMING_REPEAT="${TIMING_REPEAT:-1}"
+tmin() {
+    local var=$1 t0 d rc best=-1 i; shift
+    for (( i = 0; i < TIMING_REPEAT; i++ )); do
+        now; t0=$NOW; "$@"; rc=$?; now
+        [ "$rc" -ne 0 ] && return "$rc"
+        d=$(( NOW - t0 )); REP_EXTRA=$(( REP_EXTRA + d ))
+        if [ "$best" -lt 0 ] || [ "$d" -lt "$best" ]; then best=$d; fi
+    done
+    REP_EXTRA=$(( REP_EXTRA - best ))
+    printf -v "$var" '%d' $(( ${!var} + best ))
+    return 0
+}
+
+# extract_warning what rc: Extract wrote its result but ended with an error code (e.g. one file
+# failed) - the result is used, like the nicad script does; told once on the screen, always in the log
+extract_warning() {
+    log "   [warning] scripts/${EXTRACT##*/} ended with exit code $2 on $1 - its output file is used"
+    if [ ! -f "$STATE/extract_warned" ]; then
+        : > "$STATE/extract_warned"
+        status ""
+        echo "*** Warning: scripts/${EXTRACT##*/} ended with exit code $2 on $1 but wrote its output - used."
+        echo "    Some files may have failed to extract; see the log: $log_file"
+    fi
+    return 0
+}
+
+# extract_failed dir rc: Extract wrote no result - fine only when dir has no source files
+extract_failed() {
+    local f
+    f=$(find -H -L "$1" -type f -name "*.${language}" 2> /dev/null | head -1)
+    [ -z "$f" ] && return 0
+    die "scripts/${EXTRACT##*/} failed on ${1} (exit code $2, no ${1##*/}_${granularity}.xml) - see $log_file"
+}
+
+sources_only() { sed -n '/^<source /,/^<\/source>/p' "$1" > "$1.tmp" && mv "$1.tmp" "$1"; }
+
+# the NiCad programs are run directly (the commands of scripts/FindClonePairs and
+# scripts/ClusterPairs, without the scripts' start-up), so the times are the programs' own
+clonepairs() {          # clonepairs pcfile.xml -> pcfile-clones/pcfile-clones-<thr>.xml
+    local b="${1%.xml}"
+    mkdir -p "${b}-clones"
+    "${lib}/tools/clonepairs.x" "$1" "$threshold" "$minsize" "$maxsize" > "${b}-clones/${b##*/}-clones-${threshold}.xml" 2>> "$log_file"
+}
+
+make_report() {        # the report part of the nicad script, on r<rev>'s results
+    local pcfile="$1" rdir="${1%.xml}-clones"
+    local pairs="${rdir}/*_${granularity}*-clones-${threshold}.xml" classes="${rdir}/*_${granularity}*-clones-${threshold}-classes.xml"
+    if [ "$report" = "yes" ] || [ "$report" = "pairs" ]; then
+        [ "$report" = "pairs" ] && runscript "${lib}/scripts/GetSource" "$pairs" >> "$log_file" 2>&1
+        [ "$cluster" = "yes" ] && runscript "${lib}/scripts/GetSource" "$classes" >> "$log_file" 2>&1
+        [ "$report" = "pairs" ] && runscript "${lib}/scripts/MakePairHTML" "${rdir}/*_${granularity}*-clones-${threshold}-withsource.xml" >> "$log_file" 2>&1
+        [ "$cluster" = "yes" ] && runscript "${lib}/scripts/MakePairHTML" "${rdir}/*_${granularity}*-clones-${threshold}-classes-withsource.xml" >> "$log_file" 2>&1
+    elif [ "$report" = "normalized" ] || [ "$report" = "normalizedpairs" ]; then
+        [ "$report" = "normalizedpairs" ] && runscript "${lib}/scripts/GetNormSource" "$pcfile" "$pairs" >> "$log_file" 2>&1
+        [ "$cluster" = "yes" ] && runscript "${lib}/scripts/GetNormSource" "$pcfile" "$classes" >> "$log_file" 2>&1
+        [ "$report" = "normalizedpairs" ] && runscript "${lib}/scripts/MakePairHTML" "${rdir}/*_${granularity}*-clones-${threshold}-normsource.xml" >> "$log_file" 2>&1
+        [ "$cluster" = "yes" ] && runscript "${lib}/scripts/MakePairHTML" "${rdir}/*_${granularity}*-clones-${threshold}-classes-normsource.xml" >> "$log_file" 2>&1
+    fi
+    return 0
+}
+
+secs() { printf -v SECS '%d.%02ds' $(( $1 / 1000 )) $(( $1 % 1000 / 10 )); }
+
+# full_work: full NiCad on r<rev> up to the clone pairs (Extract, normalization, clonepairs.x);
+# sets ext_ms norm_ms pairs_ms CP_MS new_blocks. Used by the sequential loop and, for MODE=full
+# with JOBS > 1, by parallel jobs (each revision timed on its own).
+# manifest SNAPSHOT OUT LIST: OUT = "sha1<TAB>path inside the snapshot" of every file that Extract
+# looks at (find -H -L, *.<language>, as NiCad's Extract); LIST = the find list (file order)
+manifest() {
+    local snapd="$1" out="$2" list="$3"
+    find -H -L "$snapd" -type f > "$list"
+    awk -v p="$snapd/" -v ext=".${language}" 'index($0, p) == 1 {
+            r = substr($0, length(p) + 1)
+            if (length(r) > length(ext) && substr(r, length(r) - length(ext) + 1) == ext) printf "%s%c", r, 0 }' \
+        "$list" > "$work/mrel0"
+    ( cd "$snapd" && xargs -0 -r sha1sum ) < "$work/mrel0" | awk '{
+            h = $0; sub(/ .*/, "", h); sub(/^[^ ]+ [ *]/, "")
+            if (substr(h, 1, 1) == "\\") { h = substr(h, 2); gsub(/\\\\/, "\\") }
+            print h "\t" $0 }' > "$out"
+}
+# changes_tsv FILE: the 'changes' file a snapshot carries (scripts/get-change.ps1) ->
+# the change-set TSV this script uses. One line per changed file, the kind first and the
+# path (quoted) after it, paths relative to the snapshot:
+#     A "src/com/x/Foo.java"      added
+#     M "src/com/x/Bar.java"      modified
+#     D "src/com/x/Gone.java"     deleted
+#     R "new/path" "old/path"     renamed  (optional, two paths)
+#     C "new/path" "source/path"  copied   (optional, two paths)
+# CRLF, blank lines, backslashes in paths and unquoted paths are all accepted. Only
+# *.<language> files are kept: Extract looks at no others, so the rest change nothing.
+changes_tsv() {
+    awk -v ext=".${language}" '
+    function keep(s) { return (length(s) > length(ext) && substr(s, length(s) - length(ext) + 1) == ext) }
+    function unquote(s,   i) {               # leading "..." of s -> UQ, the rest -> REST
+        UQ = ""; REST = ""
+        if (substr(s, 1, 1) == "\"") {
+            i = index(substr(s, 2), "\"")
+            if (i == 0) return 0
+            UQ = substr(s, 2, i - 1); REST = substr(s, i + 2)
+        } else {
+            UQ = s; sub(/[ \t].*$/, "", UQ); REST = substr(s, length(UQ) + 1)
+        }
+        sub(/^[ \t]+/, "", REST)
+        return (UQ != "")
+    }
+    {
+        sub(/\r$/, ""); line = $0
+        sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
+        if (line == "" || line ~ /^#/) next
+        k = toupper(substr(line, 1, 1)); rest = substr(line, 2)
+        if (rest !~ /^[ \t]/) next                      # not "<kind> <path>"
+        sub(/^[ \t]+/, "", rest)
+        kind = (k == "A" ? "added" : (k == "M" ? "modified" : (k == "D" ? "deleted" : \
+               (k == "R" ? "renamed" : (k == "C" ? "copied" : "")))))
+        if (kind == "") next
+        if (!unquote(rest)) next
+        p = UQ; aux = ""
+        if (REST != "" && unquote(REST)) aux = UQ
+        gsub(/\\/, "/", p); gsub(/\\/, "/", aux)
+        sub(/^\.\//, "", p); sub(/^\.\//, "", aux)
+        if (!keep(p)) next
+        if ((kind == "renamed" || kind == "copied") && (aux == "" || !keep(aux))) {
+            kind = "added"; aux = ""                    # no usable second path: extract it
+        }
+        print kind "\t" p "\t" aux
+    }' "$1"
+}
+# classify PREV CUR: the change set between two manifests (like git_downloader): modified,
+# added, deleted, renamed (same content at a removed path), copied (same content still present)
+classify() {
+    awk -F'\t' '
+    FNR == NR { ph[$2] = $1; nh[$1]++; hp[$1, nh[$1]] = $2; next }
+    { ch[$2] = $1; cur[++n] = $2 }
+    END {
+        for (i = 1; i <= n; i++) {
+            p = cur[i]
+            if (p in ph) { if (ph[p] != ch[p]) print "modified\t" p "\t" }
+            else newp[++m] = p
+        }
+        for (p in ph) if (!(p in ch)) gone[p] = 1
+        for (i = 1; i <= m; i++) {
+            p = newp[i]; h = ch[p]; ren = ""; cop = ""
+            for (k = 1; k <= nh[h]; k++) {
+                q = hp[h, k]
+                if ((q in gone) && !(q in used)) { if (ren == "" || q "" < ren "") ren = q }
+                if (cop == "" || q "" < cop "") cop = q
+            }
+            if (ren != "") { used[ren] = 1; print "renamed\t" p "\t" ren }
+            else if (cop != "") print "copied\t" p "\t" cop
+            else print "added\t" p "\t"
+        }
+        for (p in gone) if (!(p in used)) print "deleted\t" p "\t"
+    }' "$1" "$2"
+}
+
+phase() { [ -n "${PHASE_FILE:-}" ] && echo "$1" > "$PHASE_FILE"; return 0; }
+full_work() {
+    # ------------------------------------------------------------- full NiCad
+    phase extract
+    now; t0=$NOW
+    rm -f "${snap}_${granularity}.xml"
+    runscript "$EXTRACT" "$granularity" "$language" "$snap" "$include" "$exclude" > "${log_file}.extract" 2>&1; rc=$?
+    # stopped (Ctrl+C, kill): the output file has only part of the blocks - never used
+    if [ "$rc" -ge 128 ]; then
+        cat "${log_file}.extract" >> "$log_file"; rm -f "${log_file}.extract" "${snap}_${granularity}.xml"
+        die "scripts/${EXTRACT##*/} was stopped on ${snap} (exit code $rc) - r${rev} is run again next time"
+    fi
+    if [ -f "${snap}_${granularity}.xml" ]; then
+        [ "$rc" = "0" ] || extract_warning "$snap" "$rc"
+        mv "${snap}_${granularity}.xml" "$raw"; sources_only "$raw"
+    else
+        extract_failed "$snap" "$rc"
+        : > "$raw"                              # the extractor wrote nothing: no source files
+    fi
+    now; ext_ms=$(( NOW - t0 ))
+    # a TXL run interrupted inside Extract (Ctrl+C) leaves a file out even when Extract ends with 0
+    cat "${log_file}.extract" >> "$log_file"
+    if grep -q -i 'interrupted' "${log_file}.extract"; then
+        rm -f "${log_file}.extract" "$raw"
+        die "scripts/${EXTRACT##*/} on ${snap}: a TXL run was interrupted (Ctrl+C?) - blocks would be missing; r${rev} is run again next time"
+    fi
+    rm -f "${log_file}.extract"
+    new_blocks=$(count_blocks "$raw")
+    [ "$new_blocks" = "0" ] && step "r${rev} has no ${language} ${granularity} (no source files yet) - empty result"
+    step "full extraction of r${rev} (all files): $new_blocks blocks -> ${raw##*/}"
+    phase normalize
+    now; t0=$NOW
+    normalize_chain "$raw" || die "normalization of r${rev} failed: $NORM_ERR"
+    now; norm_ms=$(( NOW - t0 ))
+    [ "$NORM_OUT" = "$final" ] || die "unexpected file name $NORM_OUT"
+    [ -n "$chain" ] && step "normalization (${chain#-}) of all blocks -> ${final##*/}"
+    phase clonepairs
+    now; t0=$NOW
+    # NiCad's clonepairs.x on all blocks (the command of scripts/FindClonePairs)
+    tmin CP_MS clonepairs "$final" || die "clonepairs.x failed (see $log_file)"
+    if [ "$MODE" = "inc" ] && [ "$ENGINE" = "rev" ]; then
+        # state for the next revision: all pairs before pruning; and a check that
+        # clonepairs_rev.x gives exactly the result of clonepairs.x
+        "${lib}/tools/clonepairs_rev.x" --full "$final" "$threshold" "$minsize" "$maxsize" --allpairs "$allpairs" \
+            --stats "$stats_file" --quiet > "$work/rev_r${rev}.xml" || die "clonepairs_rev.x failed"
+        if [ "${CHECK:-1}" != "1" ]; then :
+        elif cmp -s <(grep -v '^<runinfo' "$work/rev_r${rev}.xml") <(grep -v '^<runinfo' "$pairs_file"); then
+            log "   baseline check: clonepairs_rev.x == clonepairs.x (identical)"
+        else
+            log "   *** baseline check: clonepairs_rev.x differs from clonepairs.x"
+            echo "*** Warning: clonepairs_rev.x differs from your clonepairs.x on r${rev} (round=$NICADPP_ROUND) - see $log_file"
+        fi
+    fi
+    now; pairs_ms=$(( NOW - t0 - REP_EXTRA ))
+    step "clone pairs, all blocks x all blocks (clonepairs.x)"
+}
+
+# ---- per revision --------------------------------------------------------------------
+FULL_PCT="${FULL_PCT:-80}"
+CSV_HEADER="rev,mode,added,modified,deleted,renamed,copied,files_extracted,blocks,old_blocks,new_blocks,removed_blocks,pairs,pairs_kept,pairs_added,pairs_removed,classes,clones,classes_new,classes_grown,classes_shrunk,classes_changed,classes_merged,classes_split,classes_removed,compares_nicad,compares,lcs,extract_ms,normalize_ms,pairs_ms,classes_ms,total_ms,report_ms,clonepairs_ms,clusterpairs_ms,bookkeeping_ms,prepare_ms,tracking_ms,reason"
+row_file="$STATE/rows_${granularity}"; mkdir -p "$row_file"      # one row per finished revision
+# MODE=full with threads: revisions finished by a thread but not saved yet (a revision is saved
+# when all revisions before it are saved) - kept on disk, so a stopped run loses none of them
+cache_dir="$STATE/cache_${granularity}"
+CACHE_V=v2          # v2: extraction checked (not stopped, no TXL run interrupted); older entries are run again
+progress_file="$OUT/nicadpp_${granularity}_${config_name}_progress.txt"
+total=$(( last_rev - first_rev + 1 ))
+
+{ echo "=================================================="
+  echo "nicadpp ($MODE)  $system_base  r$first_rev..r$last_rev  $granularity $language  config=$config_name"
+  echo "threshold=$threshold minsize=$minsize maxsize=$maxsize transform=$transform rename=$rename filter=$filter abstract=$abstract normalize=$normalize cluster=$cluster report=$report"
+  echo "round=$NICADPP_ROUND  extractor: ${EXTRACT#${lib}/}  output: $OUT"
+  date; } | tee -a "$log_file"
+
+# revision paths
+set_paths() {
+    snap="${system_base}/r${rev}"
+    raw="$OUT/r${rev}_${granularity}.xml"
+    final="$OUT/r${rev}_${granularity}${chain}.xml"
+    rdir="$OUT/r${rev}_${granularity}${chain}-clones"
+    pairs_file="$rdir/r${rev}_${granularity}${chain}-clones-${threshold}.xml"
+    classes_file="$rdir/r${rev}_${granularity}${chain}-clones-${threshold}-classes.xml"
+    allpairs="$rdir/r${rev}_${granularity}${chain}-clones-${threshold}-allpairs.xml"
+    stats_file="$rdir/r${rev}_${granularity}${chain}-clones-${threshold}-stats.txt"
+}
+is_done() {             # r<rev> finished and saved with this configuration
+    local dfp=""
+    [ -f "$STATE/done_${granularity}_r${rev}" ] && read -r dfp < "$STATE/done_${granularity}_r${rev}"
+    [ "$dfp" = "$fingerprint" ] && [ -s "$pairs_file" ]
+}
+cache_ok() {            # r<rev> finished by a thread with this configuration, not saved yet
+    local cfp=""
+    [ "$MODE" = "full" ] && [ -f "$cache_dir/r${rev}.ok" ] || return 1
+    read -r cfp < "$cache_dir/r${rev}.ok"
+    [ "$cfp" = "fp=$fingerprint:$CACHE_V" ] && [ -s "$pairs_file" ] && { [ "$cluster" != "yes" ] || [ -f "$classes_file" ]; }
+}
+say() { if [ -n "${FINALIZING:-}" ]; then cat >> "$log_file"; else tee -a "$log_file"; fi; }
+
+# ---- MODE=full: results of an earlier run that stopped before saving them ------------------
+# (e.g. a run with threads stopped before the old version saved anything): a revision whose
+# clone pairs are complete in the output folder, with its times in the saved row / the CSV or
+# in the log line its thread printed ("r11 done ... | extract 627.41s, normalize 0.00s, clone
+# pairs 34.04s"), is taken over instead of being run again; cloneclasses.x (not run by those
+# threads) is run and timed now. ADOPT=0: run such revisions again.
+if [ "$MODE" = "full" ] && [ "${ADOPT:-1}" = "1" ]; then
+    mkdir -p "$cache_dir"
+    py adopt --out "$OUT" --gran "$granularity" --chain="$chain" --thr "$threshold" --state "$STATE" \
+        --cache "$cache_dir" --rows "$row_file" --csv "$csv_file" --log "$log_file" --config "$config_name" \
+        --first "$first_rev" --last "$last_rev" --header "$CSV_HEADER" \
+        --settings "threshold=$threshold minsize=$minsize maxsize=$maxsize transform=$transform rename=$rename filter=$filter abstract=$abstract normalize=$normalize cluster=$cluster report=$report" \
+        --settings2 "round=$NICADPP_ROUND  extractor: ${EXTRACT#${lib}/}" > "$work/adopt.txt" \
+        || { echo "*** Warning: could not check the earlier results in $OUT - they are run again"; : > "$work/adopt.txt"; }
+    ad=(); nt=(); inc=()
+    while read -r kind r e n p c b src; do
+        case "$kind" in
+            adopt)
+                rev=$r; set_paths
+                if [ "$cluster" = "yes" ] && { [ "$c" -lt 0 ] || [ ! -f "$classes_file" ]; }; then
+                    CL_MS=0
+                    tm CL_MS "${lib}/tools/cloneclasses.x" "$pairs_file" > "$classes_file" 2>> "$log_file" \
+                        || { rm -f "$classes_file"; inc+=("$r"); continue; }
+                    c=$CL_MS
+                fi
+                [ "$c" -lt 0 ] && c=0
+                printf 'fp=%s\next_ms=%d; norm_ms=%d; pairs_ms=%d; CP_MS=%d; CL_MS=%d; new_blocks=%d\n' \
+                    "$fingerprint:$CACHE_V" "$e" "$n" "$p" "$p" "$c" "$b" > "$cache_dir/r${r}.ok"
+                log "r${r}: taken over from an earlier run (times from the $src): extract ${e} ms, normalize ${n} ms, clone pairs ${p} ms, classes ${c} ms, ${b} blocks"
+                ad+=("$r") ;;
+            notimes) nt+=("$r") ;;
+            incomplete) inc+=("$r") ;;
+        esac
+    done < "$work/adopt.txt"
+    shortlist() { local x="" i=0 r; for r in "$@"; do i=$((i + 1)); [ "$i" -le 12 ] && x="$x r$r"; done; [ "$#" -gt 12 ] && x="$x ..."; echo "$x"; }
+    [ "${#ad[@]}" -gt 0 ] && echo "found ${#ad[@]} revision(s) already done by an earlier run in $OUT:$(shortlist "${ad[@]}") - taken over with their times (not run again)" | tee -a "$log_file"
+    [ "${#nt[@]}" -gt 0 ] && echo "note: ${#nt[@]} revision(s) have results in $OUT but no times (not in the CSV or the log):$(shortlist "${nt[@]}") - run again" | tee -a "$log_file"
+    [ "${#inc[@]}" -gt 0 ] && echo "note: ${#inc[@]} revision(s) have incomplete results in $OUT (the run stopped during them):$(shortlist "${inc[@]}") - run again" | tee -a "$log_file"
+fi
+
+# ---- resume: what is done already ------------------------------------------------------
+# A stopped run (Ctrl+C, shutdown, crash) continues where it stopped: every finished revision
+# has its row (with its times) in $row_file and a done file. The CSV is rebuilt from these
+# rows now, and every revision is added to it as soon as it is finished.
+n_done=0; n_cached=0; n_todo=0; nosnap=""; rows=()
+echo "#" > "$work/keep_old"
+for (( rev = first_rev; rev <= last_rev; rev++ )); do
+    set_paths
+    if [ ! -d "$snap" ]; then nosnap="$nosnap r$rev"; continue; fi
+    if is_done; then
+        n_done=$((n_done + 1))
+        if [ -f "$row_file/r${rev}" ]; then rows+=("$row_file/r${rev}"); else echo "$rev" >> "$work/keep_old"; fi
+    elif cache_ok; then n_cached=$((n_cached + 1))
+    else n_todo=$((n_todo + 1)); fi
+done
+{ echo "$CSV_HEADER"
+  { if [ -f "$csv_file" ]; then           # other revisions, and done revisions saved before rows existed
+        tail -n +2 "$csv_file" | awk -F, -v a="$first_rev" -v b="$last_rev" \
+            'FNR == NR { k[$1] = 1; next } $1 < a || $1 > b || ($1 in k)' "$work/keep_old" -
+    fi
+    for f in "${rows[@]}"; do IFS= read -r line < "$f"; printf '%s\n' "$line"; done
+  } | sort -t, -k1,1n; } > "$csv_file.tmp" && mv -f "$csv_file.tmp" "$csv_file"
+rm -f "$csv_file.new"
+if [ -n "$nosnap" ]; then
+    ns=($nosnap)
+    echo "note: ${#ns[@]} revision(s) have no snapshot ${system_base}/r<N> - skipped:$(printf ' %s' "${ns[@]:0:10}")$([ ${#ns[@]} -gt 10 ] && echo " ...")" | tee -a "$log_file"
+fi
+if [ $(( n_done + n_cached )) -gt 0 ]; then
+    if [ "$n_todo" = "0" ] && [ "$n_cached" = "0" ]; then
+        msg="all $n_done revisions r$first_rev..r$last_rev are done already - results reused, nothing to run"
+    else
+        msg="resume: $n_done revision(s) done already (results and times reused)"
+        [ "$n_cached" -gt 0 ] && msg="$msg, $n_cached finished by threads before the last run stopped (saved now, not run again)"
+        msg="$msg, $n_todo to run"
+    fi
+    echo "$msg" | tee -a "$log_file"
+fi
+
+# the progress file (MODE=full): what is saved, finished, running, left
+RUNNING=""
+write_progress() {
+    [ "$MODE" = "full" ] || return 0
+    local r x nd=0 nw=0 wait="" left=0
+    for (( r = first_rev; r <= last_rev; r++ )); do
+        x=""; [ -f "$STATE/done_${granularity}_r${r}" ] && read -r x < "$STATE/done_${granularity}_r${r}"
+        if [ "$x" = "$fingerprint" ]; then nd=$((nd + 1))
+        elif [ -f "$cache_dir/r${r}.ok" ]; then nw=$((nw + 1)); [ "$nw" -le 40 ] && wait="$wait r$r"
+        elif [ -d "${system_base}/r${r}" ]; then left=$((left + 1)); fi
+    done
+    for r in $RUNNING; do left=$((left - 1)); done
+    { echo "nicadpp baseline (MODE=full)  $system_base  r$first_rev..r$last_rev  $granularity  config=$config_name  threads=$JOBS"
+      echo "saved in the CSV:          $nd of $total revisions  ($csv_file)"
+      echo "finished, not saved yet:   $nw${wait:+ -$wait}$([ "$nw" -gt 40 ] && echo " ...")   (saved when every revision before them is saved)"
+      echo "running now:               ${RUNNING:- -}"
+      echo "not started:               $left"
+      echo ""
+      echo "If this run is stopped (Ctrl+C, shutdown), start the same command again: saved and"
+      echo "finished revisions are kept (with their times), only the others are run."
+    } > "$progress_file"
+}
+
+process_rev() {         # r<rev>: skip if done, else run (or save a thread's result) and save it
+    set_paths
+    [ -d "$snap" ] || { log "r${rev}: snapshot missing - skipped"; return 0; }
+    # already done with this configuration?
+    if is_done; then last_done=$rev; return 0; fi
+    # finished by a thread (MODE=full with threads), maybe before the run was stopped: its
+    # results and times are used, NiCad is not run again
+    CACHED=""; cache_ok && CACHED=1
+    [ -n "$CACHED" ] || rm -rf "$raw" "$final" "$rdir" "$STATE/done_${granularity}_r${rev}" "$STATE/blocks_${granularity}_r${rev}" \
+                            "$cache_dir/r${rev}.ok" "$cache_dir/r${rev}.log" "$cache_dir/r${rev}.phase"
+
+    # incremental or full?
+    mode=full; reason=""; have_order=0
+    if [ "$MODE" = "full" ]; then reason="MODE=full"
+    elif [ -z "$last_done" ]; then reason="baseline"
+    elif [ "$last_done" -ne $((rev - 1)) ]; then reason="gap after r${last_done}"
+    else mode=inc; fi
+    chg="$work/changes.tsv"
+    if [ "$mode" = "inc" ]; then
+        # the first revision with code, or a revision where most files changed, is a baseline:
+        # extracting everything directly is cheaper than extracting (almost) everything incrementally
+        pb=""; [ -f "$STATE/blocks_${granularity}_r${last_done}" ] && read -r pb < "$STATE/blocks_${granularity}_r${last_done}"
+        [ -z "$pb" ] && pb=$(count_blocks "$OUT/r${last_done}_${granularity}.xml")
+        if [ "$pb" = "0" ]; then
+            mode=full; reason="baseline: r${last_done} has no ${language} ${granularity}"
+        fi
+    fi
+    if [ "$mode" = "inc" ]; then
+        # the change set r<P> -> r<N>, in this order:
+        #   1. the 'changes' file in the snapshot (scripts/get-change.ps1 wrote it there from
+        #      the content of the two version folders) - nothing to hash again here
+        #   2. the two snapshots themselves (content hash of every source file), so it is
+        #      exactly what a full extraction of r<N> sees - whatever commits.xml says
+        #      (case-insensitive file systems, files outside git, a wrong list, ...)
+        #   3. commits.xml, if the r<P> snapshot is gone
+        # CHANGES=hash skips 1, CHANGES=file uses only 1 (and runs a baseline without it).
+        now; t_chg=$NOW
+        chg_src=""
+        snap_changes="$snap/changes"
+        prevm="$STATE/manifest_r${last_done}"
+        if [ "$CHANGES" != "hash" ] && [ -f "$snap_changes" ]; then
+            changes_tsv "$snap_changes" > "$chg" || die "cannot read $snap_changes"
+            chg_src="the 'changes' file of r${rev}"
+        elif [ "$CHANGES" = "file" ]; then
+            mode=full; reason="baseline: r${rev} has no 'changes' file (CHANGES=file)"
+        else
+            if [ ! -f "$prevm" ] && [ -d "${system_base}/r${last_done}" ]; then
+                manifest "${system_base}/r${last_done}" "$prevm" "$work/plist"
+            fi
+            if [ -f "$prevm" ]; then
+                manifest "$snap" "$STATE/manifest_r${rev}" "$work/order.txt"; have_order=1
+                classify "$prevm" "$STATE/manifest_r${rev}" > "$chg"
+                chg_src="the snapshots"
+            elif [ -f "$STATE/changes/r${rev}.tsv" ]; then
+                cp "$STATE/changes/r${rev}.tsv" "$chg"      # r<P> snapshot gone: commits.xml
+                chg_src="commits.xml (r${last_done} snapshot not found)"
+            else
+                mode=full; reason="r${last_done} snapshot, 'changes' file and commits.xml entry not found"
+            fi
+        fi
+        [ "$mode" = "inc" ] && log "   change set from $chg_src"
+        now; CHG_MS=$(( NOW - t_chg ))
+    fi
+    if [ "$mode" = "inc" ] && [ "$FULL_PCT" != "off" ]; then
+        nch=0
+        while IFS=$'\t' read -r kind path aux; do
+            case "$kind" in added|modified) case "$path" in *".${language}") nch=$((nch + 1)) ;; esac ;; esac
+        done < "$chg"
+        if [ "$nch" -gt 20 ]; then
+            [ "$have_order" = "1" ] || { find -H -L "$snap" -type f > "$work/order.txt"; have_order=1; }
+            ntot=$(grep -c "\.${language}\$" "$work/order.txt")
+            if [ "$ntot" -gt 0 ] && [ $(( nch * 100 )) -ge $(( FULL_PCT * ntot )) ]; then
+                mode=full; reason="baseline: $nch of $ntot files changed (>= ${FULL_PCT}%)"
+            fi
+        fi
+    fi
+    log ""; log "---- r${rev}: $mode ${reason}"
+
+    n_add=0; n_mod=0; n_del=0; n_ren=0; n_cop=0; n_extract=0
+    old_blocks=0; new_blocks=0; removed_blocks=0; blocks=""; cmp_nicad=""; cmp_done=""; lcs=""
+    CHG_MS=${CHG_MS:-0}; [ "$mode" = "inc" ] || CHG_MS=0
+    ext_ms=0; norm_ms=0; prep_ms=0; pairs_ms=0; cls_ms=0; rep_ms=0; CP_MS=0; CL_MS=0; track_ms=0; REP_EXTRA=0
+    [ -n "${FINALIZING:-}" ] || progress $(( idx - 1 )) "$total" "$t_loop" "r${rev}: $mode ..."
+
+    if [ "$mode" = "full" ]; then
+        if [ -n "$CACHED" ]; then
+            # done by a thread: its own times (extraction, normalization, clonepairs.x,
+            # cloneclasses.x), its log
+            source "$cache_dir/r${rev}.ok"
+            cat "$cache_dir/r${rev}.log" >> "$log_file" 2> /dev/null
+        else
+            full_work
+        fi
+        if [ -n "$last_done" ]; then removed_blocks=$(count_blocks "$OUT/r${last_done}_${granularity}.xml"); fi
+    else
+        # ------------------------------------------------------------- incremental
+        P=$((rev - 1))
+        prev_raw="$OUT/r${P}_${granularity}.xml"
+        prev_final="$OUT/r${P}_${granularity}${chain}.xml"
+        prev_rdir="$OUT/r${P}_${granularity}${chain}-clones"
+        prev_all="$prev_rdir/r${P}_${granularity}${chain}-clones-${threshold}-allpairs.xml"
+        [ -f "$prev_raw" ] && [ -f "$prev_final" ] || die "r${P} results incomplete in $OUT"
+        [ "$MODE" = "incext" ] || [ "$ENGINE" = "clonepairs2" ] || [ -f "$prev_all" ] || die "r${P} has no ...-allpairs.xml (run r${P} with ENGINE=rev)"
+
+        # change set (shell built-ins only)
+        now; t0=$NOW
+        : > "$work/purge"; : > "$work/stage"; : > "$work/rename"; : > "$work/copy"
+        reuse=1; { [ -n "$include" ] || [ -n "$exclude" ]; } && reuse=0     # paths decide what is extracted
+        while IFS=$'\t' read -r kind path aux; do
+            [ -z "$path" ] && continue
+            echo "$path" >> "$work/purge"
+            case "$kind" in
+                deleted)  n_del=$((n_del + 1)) ;;
+                added)    n_add=$((n_add + 1)); echo "$path" >> "$work/stage" ;;
+                renamed)  n_ren=$((n_ren + 1))     # same content under a new path
+                          if [ "$reuse" = "1" ] && [ -n "$aux" ]; then printf '%s\t%s\n' "$aux" "$path" >> "$work/rename"
+                          else echo "$aux" >> "$work/purge"; echo "$path" >> "$work/stage"; fi ;;
+                copied)   n_cop=$((n_cop + 1))     # new path with the content of an existing file
+                          if [ "$reuse" = "1" ] && [ -n "$aux" ]; then printf '%s\t%s\n' "$aux" "$path" >> "$work/copy"
+                          else echo "$path" >> "$work/stage"; fi ;;
+                *)        n_mod=$((n_mod + 1)); echo "$path" >> "$work/stage" ;;
+            esac
+        done < "$chg"
+        # a copy can reuse the blocks of its source only if the source is unchanged in r<P>
+        if [ -s "$work/copy" ]; then
+            sort -u -o "$work/purge" "$work/purge"
+            cut -f1 "$work/rename" > "$work/rold"
+            awk -F'\t' 'FNR == NR { bad[$0] = 1; next } ($1 in bad) { print $2 > "/dev/stderr"; next } { print }' \
+                "$work/purge" "$work/copy" > "$work/copy2" 2>> "$work/stage"
+            if [ -s "$work/rold" ]; then
+                awk -F'\t' 'FNR == NR { ren[$0] = 1; next } ($1 in ren) { print $2 > "/dev/stderr"; next } { print }' \
+                    "$work/rold" "$work/copy2" > "$work/copy" 2>> "$work/stage"
+            else mv "$work/copy2" "$work/copy"; fi
+        fi
+        now; prep_ms=$(( NOW - t0 + ${CHG_MS:-0} ))
+        step "changes r${P} -> r${rev} (from ${chg_src:-the snapshots}): added $n_add, modified $n_mod, deleted $n_del, renamed $n_ren, copied $n_cop"
+
+        # 1. extract ONLY the added / modified files: staged by hard links with ONE cp, same Extract
+        now; t0=$NOW
+        stage_sys="$STATE/stage/r${rev}"
+        rm -rf "$STATE/stage"; mkdir -p "$stage_sys"
+        case "$stage_sys" in /*) stage_abs="$stage_sys" ;; *) stage_abs="$PWD/$stage_sys" ;; esac
+        : > "$work/stage0"
+        declare -A seen=()
+        while IFS= read -r path; do
+            [ -n "$path" ] && [ -z "${seen[$path]:-}" ] && [ -f "$snap/$path" ] || continue
+            seen[$path]=1
+            printf '%s\0' "$path" >> "$work/stage0"; n_extract=$((n_extract + 1))
+        done < "$work/stage"
+        unset seen
+        delta_raw="$work/d_${granularity}.xml"; : > "$delta_raw"
+        if [ "$n_extract" -gt 0 ]; then
+            if ! ( cd "$snap" && xargs -0 cp --parents -l -t "$stage_abs" ) < "$work/stage0" 2>> "$log_file"; then
+                rm -rf "$stage_sys"; mkdir -p "$stage_sys"              # no hard links here: copy
+                ( cd "$snap" && xargs -0 cp --parents -t "$stage_abs" ) < "$work/stage0" >> "$log_file" 2>&1 \
+                    || die "cannot stage the changed files of r${rev}"
+            fi
+            rm -f "${stage_sys}_${granularity}.xml"
+            runscript "$EXTRACT" "$granularity" "$language" "$stage_sys" "$include" "$exclude" >> "$log_file" 2>&1; rc=$?
+            if [ -f "${stage_sys}_${granularity}.xml" ]; then
+                [ "$rc" = "0" ] || extract_warning "r${rev} (changed files)" "$rc"
+            else
+                extract_failed "$stage_sys" "$rc"
+            fi
+            if [ -f "${stage_sys}_${granularity}.xml" ]; then
+                awk -v sp="${stage_sys}/" -v rp="${snap}/" '
+                /^<source / { i = index($0, "file=\"" sp); if (i > 0) $0 = substr($0, 1, i + 5) rp substr($0, i + 6 + length(sp)) }
+                /^<source /,/^<\/source>/ { print }' "${stage_sys}_${granularity}.xml" > "$delta_raw"
+            fi
+        fi
+        now; ext_ms=$(( NOW - t0 ))
+        step "1. extract the added + modified files only ($n_extract files) -> new blocks"
+
+        # 2. normalize ONLY the new blocks
+        now; t0=$NOW
+        delta_norm=""
+        if [ -n "$chain" ]; then
+            normalize_chain "$delta_raw" || die "normalization of the new blocks of r${rev} failed: $NORM_ERR"
+            delta_norm="$NORM_OUT"
+        fi
+        now; norm_ms=$(( NOW - t0 ))
+
+        # 3. previous blocks: unchanged files of r<P>, paths r<P>/ -> r<N>/, + copied files;
+        #    the revision's block files; the previous pairs relabeled - ONE helper process
+        now; t0=$NOW
+        # NiCad's file order (find, as Extract): the merged files are then the files of a full run;
+        # not needed by clonepairs2.x (its pcids are previous blocks + new blocks)
+        pargs=(--order "$work/order.txt")
+        if [ "$MODE" = "inc" ] && [ "$ENGINE" = "clonepairs2" ]; then pargs=()
+        elif [ "$have_order" != "1" ]; then find -H -L "$snap" -type f > "$work/order.txt"; fi
+        if [ "$MODE" = "incext" ]; then
+            old_pc="$work/old_pc.xml"; new_pc="$work/new_pc.xml"
+            [ -n "$chain" ] && pargs+=(--final "$final" --final-mode merge)
+        elif [ "$ENGINE" = "rev" ]; then
+            old_pc="$work/old_pc.xml"; new_pc="$work/new_pc.xml"
+            pargs+=(--relabel "$prev_all" "$work/prev_allpairs.xml")
+        else
+            # clonepairs2.x: previous blocks (its file name gives the system name), new blocks,
+            # previous pairs; the revision's block file = previous blocks + new blocks (pcids)
+            mkdir -p "$work/cp2"
+            old_pc="$work/cp2/r${rev}_${granularity}${chain}.xml"; new_pc="$work/cp2/new_blocks.xml"
+            pargs+=(--final "$final" --final-mode concat)
+            cp2_prev="$prev_rdir/r${P}_${granularity}${chain}-clones-${threshold}.xml"
+            if [ -s "$work/rename" ]; then          # renamed files: a relabeled copy of the previous pairs
+                pargs+=(--relabel "$cp2_prev" "$work/cp2/prev_clones.xml"); cp2_prev="$work/cp2/prev_clones.xml"
+            fi                                      # else clonepairs2.x reads them with from=/to=
+        fi
+        [ -n "$chain" ] && pargs+=(--prev-norm "$prev_final" --delta-norm "$delta_norm")
+        prep=$(py prepare --sysbase "$system_base" --prev-rev "$P" --rev "$rev" --rename "$work/rename" \
+                --purge "$work/purge" --copy "$work/copy" --staged "$work/stage" --work "$work" --prev-raw "$prev_raw" --delta-raw "$delta_raw" \
+                --raw-out "$raw" --old-pc "$old_pc" --new-pc "$new_pc" "${pargs[@]}") \
+            || die "preparing the blocks of r${rev} failed"
+        P_dupfix=0; P_foreign=0; kv P "$prep"
+        [ "${P_foreign:-0}" = "0" ] || die "${P_foreign} extracted blocks of r${rev} are not files of ${snap}/ (the path rewrite after Extract did not match - see $work/d_${granularity}.xml)"
+        if [ "${P_dupfix:-0}" -gt 0 ]; then
+            # previous blocks of files that also have new blocks (the change list missed them, or the
+            # previous result had a file twice): dropped, so no block is in r<N> twice
+            log "   [fix] $P_dupfix blocks dropped: old blocks of files that have new blocks or no longer exist, or the same file and lines twice:"
+            sed 's/^/         /' "$work/dupfix.txt" >> "$log_file"
+        fi
+        old_blocks=$P_old; new_blocks=$P_new; removed_blocks=$P_removed; n_copyb=$P_copies; blocks=$P_blocks
+        now; prep_ms=$(( prep_ms + NOW - t0 ))
+        x=""; [ -n "$chain" ] && [ "$new_blocks" -gt 0 ] && x=", normalized (${chain#-}) - only these"
+        step "   extracted: $(( new_blocks - n_copyb )) new blocks$x"
+        x=""; [ "${n_copyb:-0}" -gt 0 ] && x=", reused $n_copyb for copied files"
+        step "2. copy of the r${P} blocks, paths r${P}/ -> r${rev}/: kept $old_blocks, removed $removed_blocks (deleted / modified files)$x"
+        step "   r${rev} = $old_blocks previous + $new_blocks new blocks -> ${final##*/}"
+
+        # 4. clone pairs
+        now; t0=$NOW
+        mkdir -p "$rdir"
+        if [ "$MODE" = "incext" ]; then
+            # baseline detection on the incrementally built block file: clonepairs.x, all x all
+            tmin CP_MS clonepairs "$final" || die "clonepairs.x failed (see $log_file)"
+        elif [ "$ENGINE" = "rev" ]; then
+            run_rev() {
+                "${lib}/tools/clonepairs_rev.x" "$old_pc" "$new_pc" "$work/prev_allpairs.xml" "$threshold" "$minsize" "$maxsize" \
+                    --name "$final" --merged-out "$final" --order "$work/order.txt" --allpairs "$allpairs" \
+                    --stats "$stats_file" --quiet > "$pairs_file" 2>> "$log_file"
+            }
+            tmin CP_MS run_rev || die "clonepairs_rev.x failed (see $log_file)"
+        else
+            # clonepairs2.x: new x previous (+ new x new); keeps the previous pairs of unchanged blocks
+            run_cp2() {
+                "${lib}/tools/clonepairs2.x" "$old_pc" "$new_pc" "$cp2_prev" "$threshold" "$minsize" "$maxsize" \
+                    "from=${system_base}/r${P}/" "to=${system_base}/r${rev}/" > "$pairs_file" 2>> "$log_file"
+            }
+            tmin CP_MS run_cp2 || die "clonepairs2.x failed (see $log_file)"
+            [ -s "$pairs_file" ] || die "clonepairs2.x wrote no result (see $log_file)"
+        fi
+        now; pairs_ms=$(( NOW - t0 - REP_EXTRA ))
+    fi
+
+    # 5. classes (+ tracked class ids) and the statistics of the revision - ONE helper process
+    now; t0=$NOW
+    fargs=()
+    if [ "$cluster" = "yes" ]; then
+        cls_out="$classes_file"; [ "$MODE" = "inc" ] && cls_out="$work/classes_nicad.xml"
+        # NiCad's cloneclasses.x (the command of scripts/ClusterPairs); a thread has run it already
+        if [ -z "$CACHED" ]; then
+            tm CL_MS "${lib}/tools/cloneclasses.x" "$pairs_file" > "$cls_out" 2>> "$log_file" || die "cloneclasses.x failed (see $log_file)"
+        fi
+        if [ "$MODE" = "inc" ]; then
+            pr=$rev; prev_cls=""; prev_pc=""
+            if [ -n "$last_done" ]; then
+                pr=$last_done
+                prev_cls="$OUT/r${pr}_${granularity}${chain}-clones/r${pr}_${granularity}${chain}-clones-${threshold}-classes.xml"
+                prev_pc="$OUT/r${pr}_${granularity}${chain}.xml"
+            fi
+            fargs+=(--nicad "$cls_out" --out "$classes_file" --changes "${classes_file%.xml}-changes.csv"
+                    --nextid-in "$STATE/nextid_${granularity}_r${pr}" --nextid-out "$STATE/nextid_${granularity}_r${rev}" --pc "$final")
+            [ -n "$prev_cls" ] && fargs+=(--prev "$prev_cls" --prev-pc "$prev_pc")
+        else
+            fargs+=(--classes "$classes_file")
+        fi
+    fi
+    now; t1=$NOW
+    rn="$work/rename"; [ "$mode" = "full" ] && { : > "$work/rename0"; rn="$work/rename0"; }
+    [ -f "$rn" ] || : > "$rn"
+    if [ -n "$last_done" ]; then
+        fargs+=(--prev-rev "$last_done" --prev-pairs "$OUT/r${last_done}_${granularity}${chain}-clones/r${last_done}_${granularity}${chain}-clones-${threshold}.xml")
+    else
+        fargs+=(--prev-rev "$rev")
+    fi
+    fin=$(py finish --sysbase "$system_base" --rev "$rev" --rename "$rn" --raw "$raw" --pairs "$pairs_file" "${fargs[@]}") \
+        || die "statistics / class tracking of r${rev} failed"
+    now
+    F_ncompares=""; F_ncompares_full=""; F_classes=""; F_clones=""; F_new=""; F_grown=""; F_shrunk=""; F_changed=""; F_merged=""; F_split=""; F_removed=""
+    kv F "$fin"
+    # class-id tracking (only MODE=inc) is timed; the statistics (run the same way in all
+    # three setups: counts, pair differences) are not part of the clone detection
+    [ "$MODE" = "inc" ] && track_ms=${F_track_ms:-0}
+    cls_ms=$(( t1 - t0 + track_ms )); [ -n "$CACHED" ] && cls_ms=$(( CL_MS + track_ms ))
+    [ -z "$blocks" ] && blocks=$F_blocks
+    echo "$blocks" > "$STATE/blocks_${granularity}_r${rev}"
+
+    now; t0=$NOW; [ "$report" != "no" ] && make_report "$final"; now; rep_ms=$(( NOW - t0 ))
+    total_ms=$(( ext_ms + norm_ms + prep_ms + pairs_ms + cls_ms ))
+
+    # comparisons
+    if [ -f "$stats_file" ]; then
+        while IFS='=' read -r k v; do
+            case "$k" in compares) cmp_done=$v ;; compares_full) cmp_nicad=$v ;; lcs) lcs=$v ;; esac
+        done < "$stats_file"
+    fi
+    if [ -z "$cmp_done" ]; then
+        cmp_done=$F_ncompares
+        if [ "$mode" = "full" ] || [ "$MODE" = "incext" ]; then cmp_nicad=$F_ncompares
+        else cmp_nicad=${F_ncompares_full:-}; fi         # clonepairs2.x: what clonepairs.x would do
+    fi
+
+    if [ "$mode" = "inc" ] && [ "$MODE" = "incext" ]; then
+        step "4. baseline detection: clonepairs.x on all $blocks blocks: $cmp_done comparisons -> $F_pairs pairs"
+    elif [ "$mode" = "inc" ]; then
+        step "4. compare the $new_blocks new blocks with the $old_blocks previous blocks (+ with each other): $cmp_done comparisons (all x all: N(N-1)/2 = $(( blocks * (blocks - 1) / 2 )))"
+        step "5. previous clone pairs copied (paths r${P}/ -> r${rev}/): kept $F_pairs_kept, removed $F_pairs_removed (deleted / modified blocks), added $F_pairs_added new -> $F_pairs pairs"
+    else
+        step "   $cmp_done comparisons -> $F_pairs pairs"
+    fi
+    if [ "$cluster" = "yes" ]; then
+        x=""; [ "$mode" = "inc" ] && x="6. "
+        y=""; [ "$MODE" = "inc" ] && y="; new $F_new, grown $F_grown, shrunk $F_shrunk, merged $F_merged, removed $F_removed"
+        step "${x}clone classes (cloneclasses.x): $F_classes classes, $F_clones clones$y -> ${classes_file##*/}"
+    fi
+    [ "$mode" = "full" ] && old_blocks=0
+    row="${rev},${mode},${n_add},${n_mod},${n_del},${n_ren},${n_cop},${n_extract},${blocks},${old_blocks},${new_blocks},${removed_blocks}"
+    row="${row},${F_pairs},${F_pairs_kept},${F_pairs_added},${F_pairs_removed}"
+    row="${row},${F_classes},${F_clones},${F_new},${F_grown},${F_shrunk},${F_changed},${F_merged},${F_split},${F_removed}"
+    row="${row},${cmp_nicad},${cmp_done},${lcs},${ext_ms},${norm_ms},${pairs_ms},${cls_ms},${total_ms},${rep_ms}"
+    row="${row},${CP_MS},${CL_MS},$(( prep_ms + pairs_ms + cls_ms - CP_MS - CL_MS - track_ms )),${prep_ms},${track_ms},${reason//,/;}"
+    # saved: the row of the revision, then "done", then the CSV (a run that is stopped here
+    # rebuilds the CSV from the rows when it is started again)
+    echo "$row" > "$row_file/r${rev}"
+    echo "$fingerprint" > "$STATE/done_${granularity}_r${rev}"
+    echo "$row" >> "$csv_file"
+    [ -n "$CACHED" ] && rm -f "$cache_dir/r${rev}.ok" "$cache_dir/r${rev}.log" "$cache_dir/r${rev}.phase"
+    last_done=$rev; SAVED_REV=$rev
+
+    status ""
+    secs "$total_ms"
+    if [ "$mode" = "inc" ]; then
+        cls_txt="classes $F_classes"; [ "$MODE" = "inc" ] && cls_txt="$cls_txt (new $F_new, removed $F_removed)"
+        printf 'r%-6s inc  | files +%d ~%d -%d ren %d cp %d | blocks %d (new %d, removed %d) | pairs %s (+%s -%s) | %s | compares %s%s | %s\n' \
+            "$rev" "$n_add" "$n_mod" "$n_del" "$n_ren" "$n_cop" "$blocks" "$new_blocks" "$removed_blocks" \
+            "$F_pairs" "$F_pairs_added" "$F_pairs_removed" "$cls_txt" "$cmp_done" "${cmp_nicad:+ of $cmp_nicad}" "$SECS" | say
+    else
+        printf 'r%-6s full | %s | blocks %d | pairs %s | classes %s | compares %s | %s\n' "$rev" "${reason}" "$blocks" \
+            "$F_pairs" "$F_classes" "$cmp_done" "$SECS" | say
+    fi
+    if [ "$MODE" = "inc" ] && [ -n "$last_done" ] && [ "${KEEP_ALLPAIRS:-1}" = "0" ] && [ "$rev" -gt "$first_rev" ]; then
+        rm -f "$OUT/r$((rev - 1))_${granularity}${chain}-clones/"*-allpairs.xml
+    fi
+    [ -n "${FINALIZING:-}" ] || write_progress
+    return 0
+}
+
+# ---- MODE=full with threads: the revisions are independent, so N of them run at the same time.
+# Each thread times its own revision exactly as a sequential run does (Extract, normalization,
+# clonepairs.x, cloneclasses.x); only the elapsed time of the whole run gets shorter.
+# A finished revision is kept at once (cache); the statistics and the CSV row are made in
+# revision order: r<N> is saved when r<first>..r<N-1> are saved (they compare with r<N-1>).
+JOBS="${THREADS_ARG:-${THREADS:-${JOBS:-1}}}"; [[ "$JOBS" =~ ^[0-9]+$ ]] && [ "$JOBS" -ge 1 ] || JOBS=1
+# more jobs than processors: the jobs wait for each other and every revision's time grows
+# (8 jobs on 2 processors: 3 s -> 13 s per revision), so JOBS is limited to the processors
+NCPU=$(nproc 2> /dev/null || echo 1)
+if [ "$MODE" = "full" ] && [ "$JOBS" -gt "$NCPU" ]; then
+    echo "threads=$JOBS but this computer has $NCPU processors: using $NCPU threads (more would slow every revision down)" | tee -a "$log_file"
+    JOBS=$NCPU
+fi
+now; t_all=$NOW
+if [ "$MODE" != "full" ] && [ "$JOBS" -gt 1 ]; then
+    echo "note: threads=$JOBS is used by MODE=full only - in the incremental modes every revision needs the previous one" | tee -a "$log_file"
+fi
+last_done=""; idx=0; now; t_loop=$NOW
+declare -A pending=() failedrev=()
+fin_next=$first_rev
+# finalize_ready: save, in revision order, every revision that is finished; stops at the first
+# revision that is still running or waiting to start
+finalize_ready() {
+    local r s0="" s1="" ns=0
+    while [ "$fin_next" -le "$last_rev" ]; do
+        r=$fin_next
+        [ -n "${pending[$r]:-}" ] && break
+        if [ -z "${failedrev[$r]:-}" ]; then
+            rev=$r; SAVED_REV=""; FINALIZING=1
+            process_rev
+            FINALIZING=""
+            if [ "$SAVED_REV" = "$r" ]; then [ -z "$s0" ] && s0=$r; s1=$r; ns=$((ns + 1)); fi
+        fi
+        fin_next=$((fin_next + 1))
+    done
+    if [ "$ns" -gt 0 ]; then
+        status ""
+        if [ "$ns" = 1 ]; then echo "      saved r$s0 to the CSV"
+        else echo "      saved r$s0..r$s1 ($ns revisions) to the CSV"; fi | tee -a "$log_file"
+    fi
+    write_progress
+}
+if [ "$MODE" = "full" ] && [ "$JOBS" -gt 1 ]; then
+    mkdir -p "$cache_dir"
+    # threads of an earlier run that are still running (that run was killed): stopped first
+    for f in "$cache_dir"/r*.pid; do
+        [ -f "$f" ] || continue
+        read -r p < "$f"
+        if [ -n "$p" ] && kill -0 "$p" 2> /dev/null && [ -r "/proc/$p/cmdline" ] && tr '\0' ' ' < "/proc/$p/cmdline" | grep -q nicadpp; then
+            echo "stopping a thread left running by an earlier run (pid $p, ${f##*/})" | tee -a "$log_file"
+            kill -TERM -- "-$p" 2> /dev/null || kill -TERM "$p" 2> /dev/null
+        fi
+        rm -f "$f"
+    done
+    todo=()
+    for (( rev = first_rev; rev <= last_rev; rev++ )); do
+        set_paths
+        [ -d "$snap" ] || continue
+        is_done && continue
+        cache_ok && continue
+        todo+=("$rev"); pending[$rev]=1
+    done
+    ntodo=${#todo[@]}
+    # an Extract of an earlier run still writing (its run was stopped, the thread was not): two
+    # extractions into the same file would mix - stop here
+    now_s=$(date +%s); busy=""
+    for rev in "${todo[@]}"; do
+        f="${system_base}/r${rev}_${granularity}.xml"
+        [ -f "$f" ] || continue
+        m=$(stat -c %Y "$f" 2> /dev/null || echo 0)
+        [ $(( now_s - m )) -lt 180 ] && busy="$busy r$rev"
+    done
+    if [ -n "$busy" ]; then
+        echo "*** Error: an extraction of an earlier run seems to be still running:$busy"
+        echo "    ($system_base/r<N>_${granularity}.xml changed in the last 3 minutes)."
+        echo "    Stop it first - close the other Cygwin windows, or in Windows Task Manager end the"
+        echo "    processes *extract*.x / bash - then run this command again."
+        echo "    (If nothing is running any more, delete those files or wait 3 minutes.)"
+        exit 98
+    fi
+    finalize_ready                          # revisions finished before a stop: saved now
+    if [ "$ntodo" -gt 0 ]; then
+        echo "running $ntodo revisions, $JOBS threads (each revision timed on its own; a finished revision is kept at once and saved to the CSV in revision order)" | tee -a "$log_file"
+        declare -A jpid=() jstart=() jblocks=()
+        runlist=(); qi=0; ndone=0; nfail=0; failed=""; est=""; tick=0
+        while [ "$qi" -lt "$ntodo" ] || [ "${#runlist[@]}" -gt 0 ]; do
+            # start jobs up to JOBS
+            while [ "${#runlist[@]}" -lt "$JOBS" ] && [ "$qi" -lt "$ntodo" ]; do
+                rev=${todo[$qi]}; qi=$((qi + 1)); set_paths
+                rm -rf "$raw" "$final" "$rdir" "$STATE/done_${granularity}_r${rev}" "$STATE/blocks_${granularity}_r${rev}" \
+                       "$cache_dir/r${rev}.ok" "$cache_dir/r${rev}.tmp" "$cache_dir/r${rev}.phase"
+                set -m                       # the thread gets its own process group (Ctrl+C in the
+                (                            # terminal does not reach it; kill_jobs stops it whole)
+                    set +m
+                    trap - EXIT INT TERM
+                    log_file="$cache_dir/r${rev}.log"; PROGRESS=0; : > "$log_file"
+                    PHASE_FILE="$cache_dir/r${rev}.phase"
+                    ext_ms=0; norm_ms=0; pairs_ms=0; CP_MS=0; CL_MS=0; REP_EXTRA=0
+                    full_work > /dev/null
+                    if [ "$cluster" = "yes" ]; then
+                        phase classes
+                        tm CL_MS "${lib}/tools/cloneclasses.x" "$pairs_file" > "$classes_file" 2>> "$log_file" \
+                            || die "cloneclasses.x failed on r${rev} (see $log_file)"
+                    fi
+                    # kept: written complete, then renamed (a stop in between leaves no .ok)
+                    printf 'fp=%s\next_ms=%d; norm_ms=%d; pairs_ms=%d; CP_MS=%d; CL_MS=%d; new_blocks=%d\n' \
+                        "$fingerprint:$CACHE_V" "$ext_ms" "$norm_ms" "$pairs_ms" "$CP_MS" "$CL_MS" "$new_blocks" > "$cache_dir/r${rev}.tmp" \
+                        && mv -f "$cache_dir/r${rev}.tmp" "$cache_dir/r${rev}.ok"
+                ) > /dev/null 2>&1 &
+                jpid[$rev]=$!
+                set +m
+                echo "${jpid[$rev]}" > "$cache_dir/r${rev}.pid"
+                now; jstart[$rev]=$NOW; jblocks[$rev]=0; runlist+=("$rev"); started=1
+            done
+            RUNNING="${runlist[*]/#/r}"
+            RUNJOBS=""; for r in "${runlist[@]}"; do RUNJOBS="$RUNJOBS ${jpid[$r]}"; done; RUNREVS="${runlist[*]}"
+            [ -n "${started:-}" ] && write_progress; started=""
+            sleep 1; tick=$((tick + 1))
+            # finished jobs: one line each, as soon as it is done
+            still=()
+            for rev in "${runlist[@]}"; do
+                if kill -0 "${jpid[$rev]}" 2> /dev/null; then still+=("$rev"); continue; fi
+                wait "${jpid[$rev]}" 2> /dev/null
+                rm -f "$cache_dir/r${rev}.pid"
+                status ""
+                unset "pending[$rev]"
+                set_paths
+                if cache_ok; then
+                    ndone=$((ndone + 1))
+                    ext_ms=0; norm_ms=0; pairs_ms=0; CP_MS=0; CL_MS=0; new_blocks=0
+                    source "$cache_dir/r${rev}.ok"; est=$new_blocks
+                    secs $(( ext_ms + norm_ms + pairs_ms + CL_MS )); t_rev=$SECS
+                    secs "$ext_ms"; t_e=$SECS; secs "$norm_ms"; t_n=$SECS; secs "$pairs_ms"; t_p=$SECS
+                    printf 'r%-6s done %4d/%d | blocks %d | extract %s, normalize %s, clone pairs %s | %s\n' \
+                        "$rev" "$ndone" "$ntodo" "$new_blocks" "$t_e" "$t_n" "$t_p" "$t_rev" | tee -a "$log_file"
+                else
+                    nfail=$((nfail + 1)); failed="$failed r${rev}"; failedrev[$rev]=1
+                    echo "r${rev}   FAILED - see $cache_dir/r${rev}.log" | tee -a "$log_file"
+                fi
+            done
+            runlist=("${still[@]}")
+            RUNNING="${runlist[*]/#/r}"
+            RUNJOBS=""; for r in "${runlist[@]}"; do RUNJOBS="$RUNJOBS ${jpid[$r]}"; done; RUNREVS="${runlist[*]}"
+            finalize_ready                  # save what can be saved in revision order
+            # blocks extracted so far by each running job (every 3 s: one grep per job)
+            if [ $((tick % 3)) = 0 ]; then
+                for rev in "${runlist[@]}"; do
+                    f="${system_base}/r${rev}_${granularity}.xml"
+                    [ -f "$f" ] && jblocks[$rev]=$(grep -c '^<source ' "$f" 2> /dev/null)
+                done
+            fi
+            # status line: overall bar + saved + what every running revision is doing
+            if [ "$PROGRESS" = "1" ]; then
+                line=""
+                [ "$fin_next" -gt "$first_rev" ] && line=" CSV to r$((fin_next - 1)) |"
+                for rev in "${runlist[@]}"; do
+                    ph=extract; [ -f "$cache_dir/r${rev}.phase" ] && read -r ph < "$cache_dir/r${rev}.phase"
+                    now; fmt_dur $(( NOW - jstart[$rev] ))
+                    case "$ph" in
+                        extract) line="$line r${rev}:extract ${jblocks[$rev]:-0}${est:+/~$est} $DUR" ;;
+                        *)       line="$line r${rev}:$ph $DUR" ;;
+                    esac
+                done
+                progress "$ndone" "$ntodo" "$t_all" "|$line"
+            fi
+        done
+        status ""
+        RUNNING=""
+        finalize_ready
+        now; fmt_dur $(( NOW - t_all ))
+        echo "$ndone of $ntodo revisions extracted and compared in $DUR (the CSV has each revision's own times)" | tee -a "$log_file"
+        if [ "$nfail" -gt 0 ]; then
+            for rev in $failed; do rev=${rev#r}; cat "$cache_dir/r${rev}.log" >> "$log_file" 2> /dev/null; done
+            die "$nfail revision(s) failed:$failed (logs in $cache_dir) - all other revisions are saved; run the same command again to retry only these"
+        fi
+    fi
+fi
+
+# ---- one revision after another (and every revision not saved above) ----------------------
+for (( rev = first_rev; rev <= last_rev; rev++ )); do
+    idx=$((idx + 1))
+    process_rev
+done
+
+rm -rf "$STATE/par"
+[ "$MODE" = "full" ] && rmdir "$cache_dir" 2> /dev/null
+{ head -1 "$csv_file"; tail -n +2 "$csv_file" | sort -t, -k1,1n; } > "$csv_file.tmp" && mv -f "$csv_file.tmp" "$csv_file"
+write_progress
+now
+echo "==================================================" | tee -a "$log_file"
+echo "Done in $(( (NOW - t_all) / 1000 ))s (this run).  Times of every revision: $csv_file" | tee -a "$log_file"
+echo "Log: $log_file" | tee -a "$log_file"
+if [ "$MODE" = "inc" ]; then echo "Compare with full NiCad:  MODE=full $0 $*   then   MODE=verify $0 $*"; fi

@@ -1,0 +1,30 @@
+#!/bin/bash
+# git_downloader - Git repository -> systems/<name>/r<N> snapshots + commits.xml
+# Usage (from the NiCad root):
+#   ./scripts/git_downloader <repo-url-or-path> [name] <from> <to> [--lang L] ...
+#   ./scripts/git_downloader <repo-url-or-path> --info
+# See scripts/git_downloader.py for all options.
+
+here="$(cd "$(dirname "$0")" && pwd)"
+script=""
+for cand in "$here/git_downloader.py" "$here/scripts/git_downloader.py"; do
+    [ -f "$cand" ] && { script="$cand"; break; }
+done
+if [ -z "$script" ]; then
+    echo "*** Error: git_downloader.py not found in $here or $here/scripts"
+    exit 1
+fi
+
+for py in python3 python; do
+    command -v "$py" > /dev/null 2>&1 || continue
+    "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 6) else 1)' 2> /dev/null || continue
+    # Windows Python called from Cygwin needs a Windows path to the script
+    if command -v cygpath > /dev/null 2>&1 && \
+       "$py" -c 'import sys; sys.exit(0 if sys.platform == "win32" else 1)' 2> /dev/null; then
+        script="$(cygpath -w "$script")"
+    fi
+    exec "$py" "$script" "$@"
+done
+
+echo "*** Error: Python 3.6+ not found (tried python3, python)"
+exit 1

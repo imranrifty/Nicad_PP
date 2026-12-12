@@ -1,0 +1,160 @@
+#!/bin/bash
+# ============================================================
+# install_nicadpp - build NiCad++ in a NiCad folder
+#
+#   In this repository, after "make":   bash install_nicadpp
+#
+#   To install NiCad++ into a NiCad installation somewhere else:
+#   1. copy install_nicadpp, scripts/ and tools/ into that NiCad folder (the folder
+#      that has tools/ and scripts/, or NiCad 7's folder with lib/nicad/)
+#   2. cd to that NiCad folder and run:   bash install_nicadpp
+#
+# It works with
+#   - NiCad 6.x   (scripts/Extract, scripts/Rename, ..., tools/clonepairs.x)
+#   - NiCad 7     (after "make": lib/nicad/scripts/extract.sh, ..., lib/nicad/tools/*.x)
+#                 -> installed into lib/nicad, which is then the folder to run from
+#
+# What it does
+#   - removes Windows line endings, makes the scripts executable
+#   - NiCad 7: adds scripts/Extract, Rename, ... (small wrappers around extract.sh, rename.sh, ...)
+#   - compiles tools/clonepairs_rev.x   (plain gcc)
+#   - compiles tools/clonepairs2.x      (NiCad's generated C: needs main.c TLI.c TLS.c and
+#                                        UNIX64/cinterface from NiCad's tools sources)
+#   - checks txl, gcc, python
+# ============================================================
+set -u
+pkg="$(cd "$(dirname "$0")" && pwd)"
+here="$(pwd)"
+
+say()  { echo "  $*"; }
+warn() { echo "  [!] $*"; }
+# Windows line endings away, without "sed -i" (sed -i makes a new file and must set its
+# permissions, which fails on drives whose Windows permissions Cygwin may not change):
+# the file is rewritten in place, so it keeps its permissions
+strip_cr() {
+    local f="$1" t
+    [ -f "$f" ] || return 0
+    grep -q $'\r' "$f" 2> /dev/null || return 0
+    t="$(mktemp)" && tr -d '\r' < "$f" > "$t" && cat "$t" > "$f"
+    rm -f "$t"
+}
+NOEXEC=""
+make_exec() {          # chmod +x only when needed; remember what could not be changed
+    [ -x "$1" ] && return 0
+    chmod +x "$1" 2> /dev/null || NOEXEC="$NOEXEC ${1#$root/}"
+}
+
+# ---- where is NiCad? -----------------------------------------------------
+if [ -d "$here/tools" ] && [ -d "$here/scripts" ] && ls "$here"/tools/clonepairs.x > /dev/null 2>&1; then
+    root="$here"; kind="NiCad 6 layout (tools/ and scripts/ here)"
+elif [ -d "$here/lib/nicad/tools" ] && [ -d "$here/lib/nicad/scripts" ]; then
+    root="$here/lib/nicad"; kind="NiCad 7 layout (lib/nicad)"
+elif [ -d "$here/tools" ] && [ -d "$here/scripts" ]; then
+    root="$here"; kind="tools/ and scripts/ here (tools/clonepairs.x not built yet?)"
+else
+    echo "*** Error: run this from your NiCad folder (the one with tools/ and scripts/,"
+    echo "    or NiCad 7's folder with lib/nicad/ after 'make')"
+    exit 1
+fi
+echo "NiCad: $root"
+echo "       $kind"
+[ -x "$root/tools/clonepairs.x" ] || warn "tools/clonepairs.x not found - build NiCad first (make)"
+[ -x "$root/tools/cloneclasses.x" ] || warn "tools/cloneclasses.x not found - build NiCad first (make)"
+
+# ---- copy our files --------------------------------------------------------
+echo "Installing files"
+mkdir -p "$root/scripts" "$root/tools"
+for f in nicadpp nicadpp-compare FindClonePairs2 nicadpp.py compare_blocks.py git_downloader git_downloader.py get-change.sh; do
+    if [ -f "$pkg/scripts/$f" ]; then
+        [ "$pkg/scripts/$f" -ef "$root/scripts/$f" ] || cp "$pkg/scripts/$f" "$root/scripts/$f"
+        strip_cr "$root/scripts/$f"
+        say "scripts/$f"
+    fi
+done
+for f in nicadpp nicadpp-compare FindClonePairs2 git_downloader get-change.sh; do make_exec "$root/scripts/$f"; done
+for f in clonepairs_rev.c clonepairs2.c clonepairs2.diff; do
+    if [ -f "$pkg/tools/$f" ]; then
+        [ "$pkg/tools/$f" -ef "$root/tools/$f" ] || cp "$pkg/tools/$f" "$root/tools/$f"
+        strip_cr "$root/tools/$f"
+        say "tools/$f"
+    fi
+done
+
+# ---- NiCad 7 script names -> the names nicadpp uses (NiCad 6 names) --------------
+echo "NiCad scripts"
+for p in "Extract extract.sh" "Transform transform.sh" "Rename rename.sh" "Filter filter.sh" \
+         "Abstract abstract.sh" "Normalize normalize.sh" "FindClonePairs findclonepairs.sh" \
+         "ClusterPairs clusterpairs.sh" "GetSource getsource.sh" "GetNormSource getnormsource.sh" \
+         "MakePairHTML makepairhtml.sh"; do
+    set -- $p
+    if [ -f "$root/scripts/$1" ] && ! grep -q "added by install_nicadpp" "$root/scripts/$1" 2> /dev/null; then
+        strip_cr "$root/scripts/$1"; make_exec "$root/scripts/$1"
+    elif [ -f "$root/scripts/$2" ]; then
+        printf '#!/bin/bash\n# NiCad 6 name for %s (added by install_nicadpp)\nexec bash "$(dirname "$0")/%s" "$@"\n' "$2" "$2" > "$root/scripts/$1"
+        make_exec "$root/scripts/$1"
+        say "scripts/$1 -> $2"
+    else
+        warn "scripts/$1 not found"
+    fi
+done
+say "nicadpp extracts with scripts/Extract (EXTRACTOR=Extract_fast to use another script)"
+
+# ---- compile ------------------------------------------------------------------
+echo "Compiling"
+command -v gcc > /dev/null 2>&1 || { warn "gcc not found (Cygwin: install the package gcc-core)"; }
+if command -v gcc > /dev/null 2>&1; then
+    if gcc -O2 -o "$root/tools/clonepairs_rev.x" "$root/tools/clonepairs_rev.c" -lm; then
+        [ -f "$root/tools/clonepairs_rev.x.exe" ] && [ ! -f "$root/tools/clonepairs_rev.x" ] && mv "$root/tools/clonepairs_rev.x.exe" "$root/tools/clonepairs_rev.x"
+        say "tools/clonepairs_rev.x"
+    else
+        warn "compiling tools/clonepairs_rev.c failed"
+    fi
+    # clonepairs2.c is Turing+-generated C: it needs NiCad's C runtime (main.c TLI.c TLS.c UNIX64/cinterface)
+    rt=""
+    for d in "$root/tools" "$here/tools" "$here/src/tools" "$root/../../src/tools"; do
+        if [ -f "$d/TLI.c" ] && [ -f "$d/TLS.c" ] && [ -f "$d/main.c" ] && [ -d "$d/UNIX64" ]; then rt="$(cd "$d" && pwd)"; break; fi
+    done
+    if [ -n "$rt" ]; then
+        b="$(mktemp -d)"
+        cp -r "$rt/TLI.c" "$rt/TLS.c" "$rt/main.c" "$rt"/TLglob.h "$rt"/UNIX* "$b/" 2> /dev/null
+        [ -f "$b/UNIX64/cinterface" ] || cp "$b/UNIX64/cinterface.h" "$b/UNIX64/cinterface" 2> /dev/null
+        [ -f "$b/UNIX64/cinterface.h" ] || cp "$b/UNIX64/cinterface" "$b/UNIX64/cinterface.h" 2> /dev/null
+        cp "$root/tools/clonepairs2.c" "$b/"
+        extra=""; [ "${OS:-}" = "Windows_NT" ] && extra="-Wl,--stack,0x20000000"
+        if ( cd "$b" && gcc -w -ansi -fPIC -O -I . $extra -o clonepairs2.x main.c TLI.c TLS.c clonepairs2.c ); then
+            if [ -f "$b/clonepairs2.x" ]; then cp "$b/clonepairs2.x" "$root/tools/clonepairs2.x"
+            else cp "$b/clonepairs2.x.exe" "$root/tools/clonepairs2.x"; fi
+            say "tools/clonepairs2.x   (runtime from $rt)"
+        else
+            warn "compiling tools/clonepairs2.c failed (only needed for ENGINE=clonepairs2)"
+        fi
+        rm -rf "$b"
+    else
+        warn "tools/clonepairs2.x not built: NiCad's C runtime (main.c TLI.c TLS.c UNIX64/) not found."
+        warn "  Only needed for ENGINE=clonepairs2. Copy those files from NiCad's tools sources into tools/ and run again."
+    fi
+fi
+
+# ---- checks ----------------------------------------------------------------------
+echo "Checks"
+if command -v txl > /dev/null 2>&1; then say "$(txl -V 2>&1 | head -1)"; else warn "txl not found in PATH"; fi
+py=""
+for c in python3 python; do command -v "$c" > /dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 6) else 1)' 2> /dev/null && { py="$c"; break; }; done
+if [ -n "$py" ]; then say "python: $($py --version 2>&1)"; else warn "Python 3.6+ not found"; fi
+case "$root" in *" "*) warn "the path has a space: always run with relative paths (./scripts/..., systems/...)";; esac
+if [ -n "$NOEXEC" ]; then
+    warn "Windows permissions on this drive did not let Cygwin make these executable:"
+    warn "  $NOEXEC"
+    warn "  run them with bash, e.g.  bash scripts/nicadpp-compare ...   (nicadpp-compare starts nicadpp with bash)"
+    warn "  permanent fix: add this line to C:\\cygwin64\\etc\\fstab and open a new Cygwin terminal"
+    warn "    none /cygdrive cygdrive binary,noacl,posix=0,user 0 0"
+fi
+
+echo ""
+if [ "$root" != "$here" ]; then
+    echo "Done. Run nicadpp from:  cd ${root#$here/}"
+else
+    echo "Done."
+fi
+echo "  put your systems in   systems/<name>/r<N>  (+ commits.xml)  - e.g. with ./scripts/git_downloader"
+echo "  ./scripts/nicadpp functions java systems/<name> type3-2 <first> <last>"
