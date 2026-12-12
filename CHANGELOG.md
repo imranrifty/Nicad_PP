@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.3 — 12 December 2026
+
+- `install_nicadpp` builds NiCad itself when it is not built: NiCad's C tools with its
+  `tools/Makefile` and its TXL parsers with its `txl/Makefile`, only what is missing, and never
+  through NiCad's top-level `Makefile` — that one runs `make clean` in both first and would throw
+  away the 115 compiled parsers. `./install_nicadpp` on its own is now the whole installation;
+  `make` still works as NiCad documents it. `NO_BUILD=1` installs NiCad++ without building NiCad.
+- A missing compiler or a failed build is reported with the compiler's own output, and
+  uncompiled TXL parsers are counted and named.
+
 ## 1.0.2 — 12 December 2026
 
 - A fresh clone could not be built: NiCad's `tools/Makefile` regenerates `tools/*.c` from its

@@ -39,16 +39,15 @@ Languages: C, C#, Java, Python, PHP, Ruby, Rust, Swift, and the others NiCad sup
 In a Cygwin terminal, in this folder:
 
 ```bash
-make                # NiCad's TXL parsers and C tools
-./install_nicadpp   # NiCad++: compiles the comparison engines, checks the dependencies
+./install_nicadpp
 ```
+
+It builds NiCad's C tools and TXL parsers if they are not built yet, then NiCad++'s two comparison
+engines, and checks the dependencies. The TXL parsers take a few minutes the first time.
+`make` builds NiCad on its own if you prefer; run `./install_nicadpp` afterwards.
 
 Run everything from this folder, with relative paths (`./scripts/…`, `systems/…`).
 Step by step, including the Cygwin packages: [GUIDE.md](GUIDE.md).
-
-If `make` stops with `tpc: No such file or directory`, run `./install_nicadpp` and then `make`
-again: git does not keep file dates, so NiCad's generated C looks older than the Turing+ sources
-it was generated from, and `install_nicadpp` corrects that.
 
 `install_nicadpp` also installs into an existing NiCad installation elsewhere — including NiCad 7,
 where it adds the NiCad 6 script names it uses.

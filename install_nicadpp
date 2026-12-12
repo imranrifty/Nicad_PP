@@ -76,17 +76,51 @@ if [ -d "$root/tools" ] && ! command -v tpc > /dev/null 2>&1; then
         say "    (so make compiles them instead of looking for the Turing+ compiler)"
     fi
 fi
+# ---- build NiCad itself, if it is not built -------------------------------
+# tools/ and txl/ are made separately, never through NiCad's top-level Makefile: that one runs
+# 'make clean' in both first, which would throw away the 115 compiled TXL parsers. Both
+# sub-makes are NiCad's own and build only what is missing, so this is a no-op once NiCad is
+# built. NO_BUILD=1 to skip it.
 # every NiCad program nicadpp runs: clonepairs.x (clone pairs), cloneclasses.x (classes),
 # streamprocess.x (used by Rename, Normalize, Transform, Filter, Abstract)
-need_make=""
-for t in clonepairs cloneclasses streamprocess; do
-    [ -x "$root/tools/$t.x" ] || need_make="$need_make tools/$t.x"
-done
+nicad_tools="clonepairs cloneclasses streamprocess"
+missing_tools() {
+    local t m=""
+    for t in $nicad_tools; do [ -x "$root/tools/$t.x" ] || m="$m tools/$t.x"; done
+    printf '%s' "$m"
+}
+# TXL parsers: txl/Makefile compiles every txl/*.txl except generic-*.txl to txl/*.x
+missing_txl() {
+    local f n=0
+    for f in "$root"/txl/*.txl; do
+        [ -f "$f" ] || continue
+        case "${f##*/}" in generic-*) continue ;; esac
+        [ -f "${f%.txl}.x" ] || n=$((n + 1))
+    done
+    printf '%s' "$n"
+}
+make_in() {            # make_in tools|txl  compiler  "what it is"
+    local d=$1 c=$2 what=$3 rc
+    command -v "$c" > /dev/null 2>&1 || { warn "$c not found - cannot build $d/ ($what)"; return 1; }
+    say "building $d/ - $what"
+    ( cd "$root/$d" && make ) 2>&1 | sed 's/^/      /'      # shown as it goes: txl/ is slow
+    rc=${PIPESTATUS[0]}
+    [ "$rc" = "0" ] || warn "make failed in $d/ (exit code $rc) - its output is above"
+    return "$rc"
+}
+if [ "${NO_BUILD:-0}" != "1" ]; then
+    [ -n "$(missing_tools)" ] && make_in tools gcc "NiCad's C tools"
+    ntxl=$(missing_txl)
+    [ "$ntxl" -gt 0 ] && make_in txl txlc "$ntxl TXL parsers - this takes a few minutes"
+fi
+
+need_make="$(missing_tools)"
 if [ -n "$need_make" ]; then
     warn "NiCad is not built:$need_make"
-    warn "    run 'make' in $root - also if it stopped with \"tpc: No such file or directory\","
-    warn "    which the line above has just fixed"
+    warn "    run 'make' in $root/tools and read what it says"
 fi
+ntxl=$(missing_txl)
+[ "$ntxl" -gt 0 ] && warn "$ntxl TXL parsers are not compiled - run 'make' in $root/txl"
 
 # ---- copy our files --------------------------------------------------------
 echo "Installing files"
