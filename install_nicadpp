@@ -58,11 +58,35 @@ else
 fi
 echo "NiCad: $root"
 echo "       $kind"
+# NiCad's tools/*.c is generated from its Turing+ sources (tools/*.t) and ships with NiCad;
+# tools/Makefile remakes it with tpc, the Turing+ compiler, when a .t or .i file is newer.
+# git does not keep file dates, so after a clone tools/*.i is written a few milliseconds after
+# tools/*.c and make stops with "tpc: No such file or directory". Touching the .c files says
+# what is true - they are the sources here - and only when tpc is really not installed.
+if [ -d "$root/tools" ] && ! command -v tpc > /dev/null 2>&1; then
+    touched=0
+    for f in "$root"/tools/*.c; do
+        [ -f "${f%.c}.t" ] || continue                 # only the files tpc generates
+        for s in "${f%.c}.t" "$root/tools/linetable.i" "$root/tools/nicadsize.i"; do
+            [ -f "$s" ] && [ "$s" -nt "$f" ] && { touch "$f" 2> /dev/null && touched=$((touched + 1)); break; }
+        done
+    done
+    if [ "$touched" -gt 0 ]; then
+        say "dates of NiCad's $touched generated C files set"
+        say "    (so make compiles them instead of looking for the Turing+ compiler)"
+    fi
+fi
 # every NiCad program nicadpp runs: clonepairs.x (clone pairs), cloneclasses.x (classes),
 # streamprocess.x (used by Rename, Normalize, Transform, Filter, Abstract)
+need_make=""
 for t in clonepairs cloneclasses streamprocess; do
-    [ -x "$root/tools/$t.x" ] || warn "tools/$t.x not found - build NiCad first (make)"
+    [ -x "$root/tools/$t.x" ] || need_make="$need_make tools/$t.x"
 done
+if [ -n "$need_make" ]; then
+    warn "NiCad is not built:$need_make"
+    warn "    run 'make' in $root - also if it stopped with \"tpc: No such file or directory\","
+    warn "    which the line above has just fixed"
+fi
 
 # ---- copy our files --------------------------------------------------------
 echo "Installing files"

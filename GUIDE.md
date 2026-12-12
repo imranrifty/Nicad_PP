@@ -44,6 +44,11 @@ make
 engines, makes the scripts executable, removes Windows line endings and checks the dependencies.
 Ready to go.
 
+If `make` stops with `tpc: No such file or directory`, run `./install_nicadpp` and then `make`
+again. NiCad's `tools/*.c` is generated from its Turing+ sources with `tpc` and ships ready to
+compile, but git does not keep file dates, so after a clone it looks older than those sources and
+`make` tries to regenerate it. `install_nicadpp` corrects the dates.
+
 Always run from this folder with relative paths (`./scripts/…`, `systems/…`), which also keeps a
 path with a space in it working.
 
@@ -223,6 +228,7 @@ to call the comparison engines by hand.
 |---|---|
 | `$'\r': command not found`, `unexpected end of file` | Windows line endings — run `./install_nicadpp` again |
 | `Permission denied` | `./install_nicadpp` makes the scripts executable; otherwise run them as `bash scripts/nicadpp …` |
+| `tpc: No such file or directory` from `make` | `./install_nicadpp`, then `make` again — see [Install](#1-install). `tpc` itself is not needed |
 | `NiCad is not built: tools/…` , `./tools/streamprocess.x: No such file or directory` | `make` has not run, or stopped with an error. Run `make` in this folder and read its output — then `./install_nicadpp` |
 | `tools/clonepairs.x not found` | build NiCad first: `make` |
 | One revision fails | it is left out and the next one is run as a baseline, so the rest of the range is still complete. Run the same command again to retry it; `ONFAIL=stop` to end the run instead |

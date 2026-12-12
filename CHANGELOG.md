@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.2 — 12 December 2026
+
+- A fresh clone could not be built: NiCad's `tools/Makefile` regenerates `tools/*.c` from its
+  Turing+ sources with `tpc` when a `.t` or `.i` file is newer, and git does not keep file dates,
+  so `tools/linetable.i` and `tools/nicadsize.i` are written a few milliseconds after the `.c`
+  files they are compared with. `make` then stopped with `tpc: No such file or directory`.
+  `install_nicadpp` now sets the dates of NiCad's generated C — only the files `tpc` generates,
+  and only when `tpc` is really not installed — so `make` compiles them. No NiCad file is changed.
+- `scripts/nicadpp` names this case in its "NiCad is not built" message.
+
 ## 1.0.1 — 12 December 2026
 
 - A revision that fails no longer ends the run: it is left out and the next revision is run as a

@@ -238,6 +238,7 @@ done
 if [ -n "$miss" ]; then
     echo "*** Error: NiCad is not built:$miss"
     echo "    run 'make' in the NiCad++ folder (it compiles tools/ and txl/), then ./install_nicadpp"
+    echo "    if make stops with \"tpc: No such file or directory\": ./install_nicadpp, then make again"
     exit 99
 fi
 
