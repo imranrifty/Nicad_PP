@@ -4,7 +4,9 @@
 *.exe
 
 # Systems under analysis: revision snapshots, change sets, results
-/systems/
+# (the folder itself is in the repository, with its README; its contents are not)
+/systems/*
+!/systems/README.md
 
 # NiCad run state and logs
 .nicad_lock

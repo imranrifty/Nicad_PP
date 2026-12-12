@@ -112,6 +112,7 @@ Everything else in this repository is NiCad 6.2, unchanged.
 ## Documentation
 
 - **[GUIDE.md](GUIDE.md)** — install, every command, the options, the output files, troubleshooting
+- [systems/README.md](systems/README.md) — what a system folder looks like and how to fill it
 - [CHANGELOG.md](CHANGELOG.md) · [NOTICE.md](NOTICE.md)
 - NiCad's own: [00-README-NiCad6.txt](00-README-NiCad6.txt), [config/00-README.txt](config/00-README.txt)
 
