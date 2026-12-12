@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.1 — 12 December 2026
+
+- A revision that fails no longer ends the run: it is left out and the next revision is run as a
+  baseline, so the revisions before and after it are complete. The ones left out are listed at the
+  end of the run and in `nicadpp_<gran>_<config>_skipped.txt`, and the same command run again
+  retries only them. `ONFAIL=stop` keeps the old behaviour; `SKIP_MAX` (default 5) ends the run
+  after that many failures in a row.
+- `scripts/nicadpp` checks that the NiCad programs it runs are built (`clonepairs.x`,
+  `cloneclasses.x`, and `streamprocess.x` when the configuration normalizes) and says to run
+  `make`, instead of failing on every revision inside `scripts/Rename`. `install_nicadpp` checks
+  `streamprocess.x` too.
+
 ## 1.0.0 — 12 December 2026
 
 First release. NiCad 6.2 with incremental clone detection over revision histories.

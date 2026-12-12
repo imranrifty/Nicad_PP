@@ -51,6 +51,13 @@
 #                 else the content hashes of the two snapshots, else commits.xml (default)
 #     CHANGES=hash   ignore the 'changes' files, always hash the two snapshots
 #     CHANGES=file   use only the 'changes' files; a revision without one is run as a baseline
+#   ONFAIL=skip   a revision that fails (a file NiCad cannot parse, a normalization that writes
+#                 nothing, ...) is left out and the run goes on; the next revision is run as a
+#                 baseline, so the revisions before and after it are complete. The ones left out
+#                 are listed at the end and in <output>/nicadpp_<gran>_<config>_skipped.txt, and
+#                 the same command run again retries only them (default)
+#     ONFAIL=stop    end the run at the first revision that fails
+#     SKIP_MAX=5     stop after this many failures in a row (a broken build, not a bad revision)
 #   CHECK=0       do not check the baseline pairs against the original clonepairs.x
 #   PROGRESS=0    no progress line
 #   EXTRACTOR=Extract_fast   use scripts/Extract_fast instead of scripts/Extract
@@ -101,6 +108,8 @@ MODE="${MODE:-inc}"
 ENGINE="${ENGINE:-rev}"
 CHANGES="${CHANGES:-auto}"
 case "$CHANGES" in auto|file|hash) ;; *) echo "*** Error: CHANGES must be auto, file or hash (got '$CHANGES')"; exit 99 ;; esac
+ONFAIL="${ONFAIL:-skip}"              # skip: leave a failed revision out and go on; stop: end the run
+case "$ONFAIL" in skip|stop) ;; *) echo "*** Error: ONFAIL must be skip or stop (got '$ONFAIL')"; exit 99 ;; esac
 config="${lib}/config/${config_name}.cfg"
 [ -s "$config" ] || { echo "*** Error: configuration file $config not found"; exit 99; }
 [ -d "$system_base" ] || { echo "*** Error: $system_base not found"; exit 99; }
@@ -216,6 +225,22 @@ if [ "$MODE" = "inc" ]; then
         *) echo "*** Error: ENGINE must be rev or clonepairs2"; exit 99 ;;
     esac
 fi
+# NiCad's own programs: built by 'make' in this folder, not by install_nicadpp. One of them
+# missing fails on every revision (scripts/Rename: "./tools/streamprocess.x: No such file or
+# directory"), so it is reported here, once, before anything is run.
+needed=clonepairs
+[ -n "$chain" ] && needed="$needed streamprocess"
+[ "$cluster" = "yes" ] && needed="$needed cloneclasses"
+miss=""
+for t in $needed; do
+    [ -f "${lib}/tools/$t.x" ] || [ -f "${lib}/tools/$t.x.exe" ] || miss="$miss tools/$t.x"
+done
+if [ -n "$miss" ]; then
+    echo "*** Error: NiCad is not built:$miss"
+    echo "    run 'make' in the NiCad++ folder (it compiles tools/ and txl/), then ./install_nicadpp"
+    exit 99
+fi
+
 export NICADPP_INCPAIRS=0            # if the old NiCad++ wrapper is installed: use the original
 
 STATE="$OUT/.nicadpp"
@@ -1129,6 +1154,7 @@ if [ "$MODE" != "full" ] && [ "$JOBS" -gt 1 ]; then
     echo "note: threads=$JOBS is used by MODE=full only - in the incremental modes every revision needs the previous one" | tee -a "$log_file"
 fi
 last_done=""; idx=0; now; t_loop=$NOW
+nskip=0; skipped=""; inrow=0         # ONFAIL=skip: the revisions left out
 declare -A pending=() failedrev=()
 fin_next=$first_rev
 # finalize_ready: save, in revision order, every revision that is finished; stops at the first
@@ -1284,15 +1310,52 @@ if [ "$MODE" = "full" ] && [ "$JOBS" -gt 1 ]; then
         echo "$ndone of $ntodo revisions extracted and compared in $DUR (the CSV has each revision's own times)" | tee -a "$log_file"
         if [ "$nfail" -gt 0 ]; then
             for rev in $failed; do rev=${rev#r}; cat "$cache_dir/r${rev}.log" >> "$log_file" 2> /dev/null; done
-            die "$nfail revision(s) failed:$failed (logs in $cache_dir) - all other revisions are saved; run the same command again to retry only these"
+            if [ "$ONFAIL" = "skip" ]; then
+                echo "*** Warning: $nfail revision(s) failed in a thread:$failed (logs in $cache_dir)" | tee -a "$log_file"
+                echo "    they are run again below, one after another; one that fails again is left out" | tee -a "$log_file"
+            else
+                die "$nfail revision(s) failed:$failed (logs in $cache_dir) - all other revisions are saved; run the same command again to retry only these"
+            fi
         fi
     fi
 fi
 
 # ---- one revision after another (and every revision not saved above) ----------------------
+# ONFAIL=skip (default): a revision that fails is left out and the run goes on with the next
+# one. That one has no previous result to build on, so it is run as a baseline ("gap after
+# r<N>", the same as after a missing snapshot) and the incremental chain starts again there.
+# process_rev runs in a subshell, so its 'die' ends the revision instead of the run; a finished
+# revision writes everything it keeps to disk (CSV row, done marker, block count), so nothing
+# is lost - only last_done has to be read back here.
+# SKIP_MAX failures in a row end the run: that is a broken build or configuration (a missing
+# tools/*.x, a parser the language has not got), not a revision NiCad cannot read.
+SKIP_MAX="${SKIP_MAX:-5}"
 for (( rev = first_rev; rev <= last_rev; rev++ )); do
     idx=$((idx + 1))
-    process_rev
+    if [ "$ONFAIL" = "stop" ]; then process_rev; continue; fi
+    ( process_rev ); rc=$?
+    set_paths
+    if [ "$rc" = "0" ]; then
+        inrow=0
+        # done (or skipped because the snapshot is missing - then there is no marker)
+        [ -s "$STATE/done_${granularity}_r${rev}" ] && { last_done=$rev; SAVED_REV=$rev; }
+        continue
+    fi
+    # half-finished results are removed, so the revision is run again next time
+    rm -rf "$raw" "$final" "$rdir" "$STATE/done_${granularity}_r${rev}" \
+           "$STATE/blocks_${granularity}_r${rev}" "$STATE/manifest_r${rev}" "$row_file/r${rev}"
+    nskip=$((nskip + 1)); skipped="$skipped r${rev}"; inrow=$((inrow + 1))
+    if [ "$rev" -lt "$last_rev" ]; then
+        echo "    r${rev} left out - r$((rev + 1)) is run as a baseline" | tee -a "$log_file"
+    else
+        echo "    r${rev} left out" | tee -a "$log_file"
+    fi
+    if [ "$inrow" -ge "$SKIP_MAX" ] && [ "$rev" -lt "$last_rev" ]; then
+        echo "*** Error: $inrow revisions in a row failed - stopping before the rest"
+        echo "    the cause is the same every time; fix it (see $log_file) and run the same"
+        echo "    command again, or raise the limit with SKIP_MAX=<n>"
+        exit 99
+    fi
 done
 
 rm -rf "$STATE/par"
@@ -1302,5 +1365,15 @@ write_progress
 now
 echo "==================================================" | tee -a "$log_file"
 echo "Done in $(( (NOW - t_all) / 1000 ))s (this run).  Times of every revision: $csv_file" | tee -a "$log_file"
+if [ "$nskip" -gt 0 ]; then
+    skip_file="$OUT/nicadpp_${granularity}_${config_name}_skipped.txt"
+    for r in $skipped; do echo "$r"; done > "$skip_file"
+    echo "$nskip revision(s) left out:$skipped" | tee -a "$log_file"
+    echo "   the revision after each of them was run as a baseline, so the ones before and" | tee -a "$log_file"
+    echo "   after it are complete. The list is in $skip_file; the same command run again" | tee -a "$log_file"
+    echo "   retries only these. ONFAIL=stop ends the run at the first failure instead." | tee -a "$log_file"
+else
+    rm -f "$OUT/nicadpp_${granularity}_${config_name}_skipped.txt"      # from an earlier run
+fi
 echo "Log: $log_file" | tee -a "$log_file"
 if [ "$MODE" = "inc" ]; then echo "Compare with full NiCad:  MODE=full $0 $*   then   MODE=verify $0 $*"; fi

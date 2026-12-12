@@ -126,7 +126,9 @@ extension.
 | config | a file in `config/` without `.cfg`: `type1`, `type2`, `type3`, `type3-2`, … |
 | first, last | revision numbers |
 
-One config per run. A stopped run continues where it left off — finished revisions are skipped.
+One config per run. A stopped run continues where it left off — finished revisions are skipped. A
+revision that fails is left out and the next one is run as a baseline; running the same command
+again retries the ones left out.
 
 Only the added and modified files of a revision are extracted and normalized; the blocks of
 unchanged files are carried over from the previous revision. Only the new blocks are compared, with
@@ -200,6 +202,9 @@ Set as environment variables, e.g.
 | `ENGINE=clonepairs2` | compare with `tools/clonepairs2.x` (NiCad's `clonepairs.c` made incremental); output in `nicadpp2_<config>/` |
 | `CHANGES=auto` (default) | change set from the `changes` file of the revision, else the content hashes of the two snapshots, else `commits.xml`. `CHANGES=hash` ignores the `changes` files, `CHANGES=file` uses only them. The log line `change set from …` says which was used |
 | `FULL_PCT=80` (default) | run a revision as a baseline when at least 80 % of the source files (and more than 20) were added or modified — extracting almost everything incrementally is slower than extracting it directly. `FULL_PCT=off` to switch the rule off |
+| `ONFAIL=skip` (default) | a revision that fails is left out and the run goes on with the next one, which is run as a baseline. The ones left out are listed at the end and in `nicadpp_<gran>_<config>_skipped.txt`; the same command run again retries only them |
+| `ONFAIL=stop` | end the run at the first revision that fails |
+| `SKIP_MAX=5` (default) | end the run after this many failures in a row — the cause is then the installation or the configuration, not the revisions |
 | `STEPS=1` | print every step of every revision |
 | `MODE=full` | standard NiCad on every revision, into `nicadfull_<config>/` |
 | `MODE=incext` | incremental extraction, full detection, into `nicadext_<config>/` |
@@ -218,7 +223,9 @@ to call the comparison engines by hand.
 |---|---|
 | `$'\r': command not found`, `unexpected end of file` | Windows line endings — run `./install_nicadpp` again |
 | `Permission denied` | `./install_nicadpp` makes the scripts executable; otherwise run them as `bash scripts/nicadpp …` |
+| `NiCad is not built: tools/…` , `./tools/streamprocess.x: No such file or directory` | `make` has not run, or stopped with an error. Run `make` in this folder and read its output — then `./install_nicadpp` |
 | `tools/clonepairs.x not found` | build NiCad first: `make` |
+| One revision fails | it is left out and the next one is run as a baseline, so the rest of the range is still complete. Run the same command again to retry it; `ONFAIL=stop` to end the run instead |
 | `tools/clonepairs2.x not built` | only needed for `ENGINE=clonepairs2`; NiCad's C runtime (`main.c`, `TLI.c`, `TLS.c`, `UNIX64/`) must be in `tools/` |
 | `txl not found in PATH` | install FreeTXL 10.8 or later |
 | `is in use by another run` | two runs on the same system; wait, or delete `systems/<name>/.nicad_lock` if none is active |

@@ -58,8 +58,11 @@ else
 fi
 echo "NiCad: $root"
 echo "       $kind"
-[ -x "$root/tools/clonepairs.x" ] || warn "tools/clonepairs.x not found - build NiCad first (make)"
-[ -x "$root/tools/cloneclasses.x" ] || warn "tools/cloneclasses.x not found - build NiCad first (make)"
+# every NiCad program nicadpp runs: clonepairs.x (clone pairs), cloneclasses.x (classes),
+# streamprocess.x (used by Rename, Normalize, Transform, Filter, Abstract)
+for t in clonepairs cloneclasses streamprocess; do
+    [ -x "$root/tools/$t.x" ] || warn "tools/$t.x not found - build NiCad first (make)"
+done
 
 # ---- copy our files --------------------------------------------------------
 echo "Installing files"
