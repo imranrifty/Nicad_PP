@@ -227,7 +227,7 @@ to call the comparison engines by hand.
 |---|---|
 | `$'\r': command not found`, `unexpected end of file` | Windows line endings — run `./install_nicadpp` again |
 | `Permission denied` | `./install_nicadpp` makes the scripts executable; otherwise run them as `bash scripts/nicadpp …` |
-| `tpc: No such file or directory` from `make` | NiCad's `tools/*.c` is generated from its Turing+ sources and ships ready to compile, but git does not keep file dates, so after a clone it looks older than those sources and `make` tries to regenerate it. `./install_nicadpp` corrects the dates and builds it; `tpc` itself is not needed |
+| `tpc: No such file or directory` from `make` | NiCad's `tools/*.c` is generated from its Turing+ sources and ships ready to compile, but git does not keep file dates, so after a clone it looks older than those sources and `make` tries to regenerate it. Run `./install_nicadpp`: it corrects the dates, and if `make` still refuses it compiles the eight C tools itself. `tpc` is not needed |
 | `NiCad is not built: tools/…` , `./tools/streamprocess.x: No such file or directory` | `./install_nicadpp` — it builds NiCad's tools. If it reports `make failed in tools/`, read the compiler output it prints |
 | `tools/clonepairs.x not found` | build NiCad first: `make` |
 | One revision fails | it is left out and the next one is run as a baseline, so the rest of the range is still complete. Run the same command again to retry it; `ONFAIL=stop` to end the run instead |

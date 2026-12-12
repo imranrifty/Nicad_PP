@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.4 — 12 December 2026
+
+- `make` could still stop with `tpc: No such file or directory` after 1.0.2 set the dates of
+  NiCad's generated C: whether make reads a file date the way the shell does depends on the file
+  system, so deciding which files look older than their sources was the wrong thing to decide.
+  All of them are set now, unconditionally.
+- And if `make` refuses anyway, `install_nicadpp` compiles NiCad's eight C tools itself, with the
+  same `gcc` command `tools/Makefile` uses, so no file date is consulted at all. Verified by
+  running a detection with the tools built that way: same clone pairs and classes.
+
 ## 1.0.3 — 12 December 2026
 
 - `install_nicadpp` builds NiCad itself when it is not built: NiCad's C tools with its

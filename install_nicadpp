@@ -63,18 +63,19 @@ echo "       $kind"
 # git does not keep file dates, so after a clone tools/*.i is written a few milliseconds after
 # tools/*.c and make stops with "tpc: No such file or directory". Touching the .c files says
 # what is true - they are the sources here - and only when tpc is really not installed.
+# All of them are touched, not only the ones that look older: whether make reads a file date the
+# way the shell does depends on the file system, and getting that wrong leaves make asking for tpc.
 if [ -d "$root/tools" ] && ! command -v tpc > /dev/null 2>&1; then
-    touched=0
+    touched=0; untouched=""
     for f in "$root"/tools/*.c; do
         [ -f "${f%.c}.t" ] || continue                 # only the files tpc generates
-        for s in "${f%.c}.t" "$root/tools/linetable.i" "$root/tools/nicadsize.i"; do
-            [ -f "$s" ] && [ "$s" -nt "$f" ] && { touch "$f" 2> /dev/null && touched=$((touched + 1)); break; }
-        done
+        if touch "$f" 2> /dev/null; then touched=$((touched + 1)); else untouched="$untouched ${f##*/}"; fi
     done
     if [ "$touched" -gt 0 ]; then
         say "dates of NiCad's $touched generated C files set"
         say "    (so make compiles them instead of looking for the Turing+ compiler)"
     fi
+    [ -n "$untouched" ] && warn "could not set the date of:$untouched"
 fi
 # ---- build NiCad itself, if it is not built -------------------------------
 # tools/ and txl/ are made separately, never through NiCad's top-level Makefile: that one runs
@@ -99,6 +100,28 @@ missing_txl() {
     done
     printf '%s' "$n"
 }
+# NiCad's eight C tools, compiled exactly as tools/Makefile compiles them but without make, so
+# that no file date is consulted at all. The generated C is what ships; its Turing+ sources and
+# tpc are not needed. Used when make will not build them.
+tools_direct() {
+    local n ms="" out ok=0
+    [ "${OS:-}" = "Windows_NT" ] && ms="-Wl,--stack,0x20000000"
+    command -v gcc > /dev/null 2>&1 || { warn "gcc not found - install Cygwin's gcc-core"; return 1; }
+    for n in cloneclasses clonepairs crossclones getsource getnormsource tohtmlpairs streamprocess splitclasses; do
+        [ -x "$root/tools/$n.x" ] && continue
+        [ -f "$root/tools/$n.c" ] || { warn "tools/$n.c is not there - the NiCad files are incomplete"; continue; }
+        # shellcheck disable=SC2086
+        out=$( cd "$root/tools" && gcc -w -O $ms -I . -o "$n.x" main.c TLI.c TLS.c "$n.c" 2>&1 )
+        [ -f "$root/tools/$n.x.exe" ] && [ ! -f "$root/tools/$n.x" ] && mv "$root/tools/$n.x.exe" "$root/tools/$n.x"
+        if [ -x "$root/tools/$n.x" ]; then
+            ok=$((ok + 1)); say "    tools/$n.x"
+        else
+            warn "gcc failed on tools/$n.c:"; printf '%s\n' "$out" | tail -8 | sed 's/^/      /'
+        fi
+    done
+    [ "$ok" -gt 0 ] && say "compiled $ok of NiCad's C tools"
+    return 0
+}
 make_in() {            # make_in tools|txl  compiler  "what it is"
     local d=$1 c=$2 what=$3 rc
     command -v "$c" > /dev/null 2>&1 || { warn "$c not found - cannot build $d/ ($what)"; return 1; }
@@ -109,7 +132,15 @@ make_in() {            # make_in tools|txl  compiler  "what it is"
     return "$rc"
 }
 if [ "${NO_BUILD:-0}" != "1" ]; then
-    [ -n "$(missing_tools)" ] && make_in tools gcc "NiCad's C tools"
+    if [ -n "$(missing_tools)" ]; then
+        make_in tools gcc "NiCad's C tools"
+        # make can still ask for tpc - it reads the file dates its own way, and on some file
+        # systems that is not the shell's way. Then the eight are compiled without make.
+        if [ -n "$(missing_tools)" ]; then
+            say "make did not build them - compiling NiCad's C tools without make"
+            tools_direct
+        fi
+    fi
     ntxl=$(missing_txl)
     [ "$ntxl" -gt 0 ] && make_in txl txlc "$ntxl TXL parsers - this takes a few minutes"
 fi
