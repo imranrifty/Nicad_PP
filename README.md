@@ -2,37 +2,38 @@
 
 Imran Rahman Ifty · Khulna University
 
-Incremental clone detection over the revision history of a software system, built on
+Clone detection over the revision history of a software system, built on
 [NiCad 6.2](https://www.txl.ca/txl-nicaddownload.html).
 
-NiCad processes every revision from scratch: it extracts and normalizes every code fragment of the
-snapshot, then compares every fragment with every other one. Over a few hundred revisions almost all
-of that work is repeated — consecutive revisions of a real repository differ in a handful of files.
+## Why
 
-NiCad++ runs the same detection incrementally:
+NiCad processes every revision from scratch — every fragment of the snapshot extracted, normalized
+and compared with every other one. Over a few hundred revisions almost all of that is repeated:
+consecutive revisions of a real repository differ in a handful of files.
+
+NiCad++ does the same detection incrementally:
 
 - only **added and modified** files are extracted and normalized; the blocks of unchanged files are
-  carried over from the previous revision (no TXL run),
+  carried over from the previous revision, with no TXL run,
 - only the **new blocks** are compared — with the previous blocks and with each other; clone pairs
   between two unchanged blocks are taken from the previous revision,
-- clone **class ids stay stable** across revisions, so classes can be followed over the history.
+- clone **class ids stay stable** across revisions, so a class can be followed over the history.
 
-The result of a revision is the clone-pair and clone-class file NiCad would have written for that
-revision. `nicadpp-compare` and `MODE=verify` check this revision by revision against a full NiCad
-run.
+The result of a revision is the clone-pair and clone-class file NiCad would have written for it.
+`nicadpp-compare` and `MODE=verify` check that, revision by revision, against a full NiCad run.
 
 ## Requirements
 
 | | |
 |---|---|
-| NiCad 6.2 | this repository; build it with `make` |
 | [FreeTXL](https://www.txl.ca/) 10.8+ | NiCad's parsers |
-| gcc | NiCad's tools and `clonepairs_rev.c` |
+| gcc, make | NiCad's C tools and NiCad++'s engines |
 | Python 3.6+ | revision download, block bookkeeping, class tracking |
 | git | revision snapshots |
-| Cygwin | on Windows — NiCad does not run under native Windows. Linux and macOS work too |
+| Cygwin | on Windows — NiCad does not run natively. Linux and macOS work too |
 
-Languages: C, C#, Java, Python, PHP, Ruby, Rust, Swift, and the others NiCad supports.
+NiCad 6.2 itself is in this repository. Languages: C, C#, Java, Python, PHP, Ruby, Rust, Swift, and
+the others NiCad supports.
 
 ## Install
 
@@ -42,61 +43,54 @@ In a Cygwin terminal, in this folder:
 ./install_nicadpp
 ```
 
-It builds NiCad's C tools and TXL parsers if they are not built yet, then NiCad++'s two comparison
-engines, and checks the dependencies. The TXL parsers take a few minutes the first time.
-`make` builds NiCad on its own if you prefer; run `./install_nicadpp` afterwards.
+It builds whatever is not built — NiCad's C tools, its TXL parsers, NiCad++'s two comparison
+engines — and checks the dependencies. The parsers take a few minutes the first time; after that the
+command is quick.
 
 Run everything from this folder, with relative paths (`./scripts/…`, `systems/…`).
-Step by step, including the Cygwin packages: [GUIDE.md](GUIDE.md).
-
-`install_nicadpp` also installs into an existing NiCad installation elsewhere — including NiCad 7,
-where it adds the NiCad 6 script names it uses.
+Step by step, including the Cygwin packages: **[GUIDE.md](GUIDE.md)**.
 
 ## Usage
 
 ```bash
-# 1. revisions 1..200 of a repository -> systems/laravel_framework/r1 … r200 + commits.xml
+# revisions 1..200 of a repository -> systems/laravel_framework/r1 … r200 + commits.xml
 ./scripts/git_downloader https://github.com/laravel/framework.git laravel_framework 1 200
 
-# 2. clone detection over those revisions, Type-3 (70% similarity)
+# clone detection over those revisions, Type-3 (70 % similarity)
 ./scripts/nicadpp functions php systems/laravel_framework type3-2 1 200
 ```
 
-`nicadpp granularity language systems/<name> config first last` — granularity `functions` or
-`blocks`, config a file in `config/` (`type1`, `type2`, `type3-2`, …), one config per run.
-A stopped run continues where it left off.
+`nicadpp granularity language systems/<name> config first last`
 
-Results land in `systems/laravel_framework/nicadpp_type3-2/`:
+granularity is `functions` or `blocks`; config is a file in `config/` without `.cfg` (`type1`,
+`type2`, `type3-2`, …), one per run. A stopped run continues where it left off; a revision that
+fails is left out and retried on the next run.
 
-| File | Content |
+For snapshots already on disk without a change set, `./scripts/get-change.sh systems/<name> <lang>`
+writes one into every revision folder. After `git_downloader` it is not needed.
+
+### Output
+
+In `systems/laravel_framework/nicadpp_type3-2/`:
+
+| File | |
 |---|---|
-| `r<N>_functions.xml`, `r<N>_functions-blind.xml` | potential clones (as NiCad writes them) |
+| `r<N>_functions.xml`, `r<N>_functions-blind.xml` | potential clones, as NiCad writes them |
 | `r<N>_functions-blind-clones/…-clones-0.30.xml` | clone pairs of the revision |
 | `…-clones-0.30-classes.xml` | clone classes, ids kept across revisions |
 | `…-clones-0.30-classes-changes.csv` | per class: unchanged / grown / shrunk / merged / split / new / removed |
 | `nicadpp_functions_type3-2.csv` | per revision: changed files, blocks, pairs (+/−), classes, comparisons, times |
 
-For snapshots that are already on disk without a change set (`systems/<name>/r1`, `r2`, `r3`, …),
-`./scripts/get-change.sh systems/<name> <language>` writes one into every revision folder.
-After `git_downloader` it is not needed.
-
-## Measuring against NiCad
+### Measuring against NiCad
 
 ```bash
 ./scripts/nicadpp-compare functions php systems/laravel_framework type3-2 1 200
 ```
 
 Runs three setups on the same revisions — full NiCad, incremental extraction with full detection,
-and fully incremental — and writes a table of their times per phase, the number of comparisons, and
-whether the clone pairs and classes of setups 2 and 3 equal those of setup 1
-(`systems/<name>/nicad_3setups_functions_type3-2.md`).
-
-## Documentation
-
-[GUIDE.md](GUIDE.md) — install, every command, the options, the output files, troubleshooting.
-
-NiCad's own documentation is in [00-README-NiCad6.txt](00-README-NiCad6.txt) and
-[config/00-README.txt](config/00-README.txt).
+and fully incremental — and writes `systems/<name>/nicad_3setups_functions_type3-2.md`: times per
+phase, number of comparisons, and whether the clone pairs and classes of setups 2 and 3 equal those
+of setup 1.
 
 ## What NiCad++ adds
 
@@ -113,7 +107,13 @@ Everything else in this repository is NiCad 6.2, unchanged.
 | `scripts/FindClonePairs2` | `FindClonePairs` for `clonepairs2.x` |
 | `tools/clonepairs_rev.c` | incremental clone-pair detection (default engine) |
 | `tools/clonepairs2.c`, `clonepairs2.diff` | NiCad's `clonepairs.c` made incremental, and the diff |
-| `install_nicadpp` | builds the above, or installs it into another NiCad installation |
+| `install_nicadpp` | builds the above; also installs into a NiCad installation elsewhere, NiCad 7 included |
+
+## Documentation
+
+- **[GUIDE.md](GUIDE.md)** — install, every command, the options, the output files, troubleshooting
+- [CHANGELOG.md](CHANGELOG.md) · [NOTICE.md](NOTICE.md)
+- NiCad's own: [00-README-NiCad6.txt](00-README-NiCad6.txt), [config/00-README.txt](config/00-README.txt)
 
 ## Acknowledgments
 
@@ -126,13 +126,12 @@ refinement of this framework.
 
 ## License and attribution
 
-NiCad++ is developed on top of the original NiCad clone detector by Cordy and Roy [1]. It extends
-NiCad 6.2 with incremental extraction and clone-pair comparison for evolving software systems.
+NiCad++ extends the original NiCad clone detector by Cordy and Roy [1] with incremental extraction
+and clone-pair comparison for evolving software systems.
 
 NiCad is Copyright 2011–2020 J.R. Cordy and C.K. Roy, Queen's University, and is included here
 under [its own license](LICENSE.txt). Published work that uses NiCad++ must acknowledge NiCad, as
-NiCad's license requires. See [NOTICE.md](NOTICE.md) for what each license covers and for what has
-been added.
+that license requires. [NOTICE.md](NOTICE.md) says what each license covers and what has been added.
 
 [1] J.R. Cordy and C.K. Roy, "The NiCad Clone Detector," in *Proc. IEEE 19th International
 Conference on Program Comprehension (ICPC)*, 2011, pp. 219–220,
